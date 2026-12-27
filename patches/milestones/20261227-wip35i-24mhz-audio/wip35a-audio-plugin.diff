@@ -1,0 +1,379 @@
+--- a/audio_plugin.c
++++ b/audio_plugin.c
+@@ -177,7 +177,8 @@
+ 	kAudioStreamPropertyVirtualFormat = 'sfmt', kAudioStreamPropertyAvailableVirtualFormats = 'sfma',
+ 	kAudioStreamPropertyPhysicalFormat = 'pft ', kAudioStreamPropertyAvailablePhysicalFormats = 'pfta',
+ 
+-	kAudioStreamTerminalTypeSpeaker = 'spkr', kAudioStreamTerminalTypeMicrophone = 'micr',
++	kAudioStreamTerminalTypeSpeaker = 'spkr', kAudioStreamTerminalTypeReceiver = 'rcvr',
++	kAudioStreamTerminalTypeMicrophone = 'micr',
+ 
+ 	kAudioServerPlugInIOOperationReadInput = 'read', kAudioServerPlugInIOOperationWriteMix = 'rite',
+ 
+@@ -200,7 +201,9 @@
+ 	OBJECT_HAWKING, OBJECT_HAWKING_INPUT,
+ 	OBJECT_ACTUATOR, OBJECT_ACTUATOR_OUTPUT,
+ 	OBJECT_CODEC, OBJECT_CODEC_INPUT,
++	OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, OBJECT_RECEIVER_INPUT,
+ 	OBJECT_SPEAKER_VOLUME,          /* the speaker output's volume control */
++	OBJECT_RECEIVER_VOLUME,         /* the earpiece output's volume control */
+ 	OBJECT_CODEC_SOURCE,            /* the codec input's data source control: its microphones */
+ 	OBJECT_LAST = OBJECT_CODEC_SOURCE
+ };
+@@ -228,6 +231,11 @@
+ 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
+ 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 2 },
+ 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_CHANNELS },
++	/* the earpiece: one mono output (duplicated to both stereo channels for the kernel: the top
++	 * amplifier 0x42 is on I2S slot 1) and a silent one-channel input for VirtualAudio's receiver
++	 * tap/HAC ports (as the Speaker has a silent input for its tap/telemetry ports) */
++	{ .object = OBJECT_RECEIVER, .uid = CFSTR("Receiver"), .output = OBJECT_RECEIVER_OUTPUT,
++	  .input = OBJECT_RECEIVER_INPUT, .output_channels = 1, .input_channels = 1 },
+ };
+ #define DEVICES                 (sizeof(devices) / sizeof(devices[0]))
+ 
+@@ -242,9 +250,12 @@
+ static int sink = -1;                   /* /dev/redwood-audio */
+ static Float64 ticks_per_frame;
+ static UInt64 written, refused;         /* frames since the speaker's I/O started */
++static UInt64 receiver_written, receiver_refused;       /* frames since the earpiece's I/O started */
+ static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
+ static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (iOS sets it once it routes there) */
+ static UInt32 speaker_muted = 0;        /* explicit mute state on OBJECT_SPEAKER */
++static Float32 receiver_volume = 1.0f;  /* the earpiece's volume control, 0 to 1 */
++static UInt32 receiver_muted = 0;       /* explicit mute state on OBJECT_RECEIVER */
+ 
+ static void
+ say(const char *format, ...)
+@@ -438,7 +449,10 @@
+ #define LIST(x)         (v.u.words[v.size / sizeof(UInt32)] = (x), v.size += sizeof(UInt32))
+ #define STRING(x)       (v.u.cf = (x), v.cf = true, v.size = sizeof(CFStringRef))
+ #define FLOAT(x)        (v.u.decimal = (x), v.size = sizeof(Float32))
+-	if (object == OBJECT_SPEAKER_VOLUME) {
++	if (object == OBJECT_SPEAKER_VOLUME || object == OBJECT_RECEIVER_VOLUME) {
++		bool receiver = object == OBJECT_RECEIVER_VOLUME;
++		Float32 lev = receiver ? receiver_volume : volume;
++
+ 		switch (selector) {
+ 		case kAudioObjectPropertyBaseClass:
+ 			WORD(kAudioLevelControlClassID);
+@@ -447,7 +461,7 @@
+ 			WORD(kAudioVolumeControlClassID);
+ 			break;
+ 		case kAudioObjectPropertyOwner:
+-			WORD(OBJECT_SPEAKER);
++			WORD(receiver ? OBJECT_RECEIVER : OBJECT_SPEAKER);
+ 			break;
+ 		case kAudioObjectPropertyOwnedObjects:
+ 			v.empty = true;
+@@ -459,10 +473,10 @@
+ 			WORD(0);
+ 			break;
+ 		case kAudioLevelControlPropertyScalarValue:
+-			FLOAT(volume);
++			FLOAT(lev);
+ 			break;
+ 		case kAudioLevelControlPropertyDecibelValue:
+-			FLOAT(scalar_to_db(volume));
++			FLOAT(scalar_to_db(lev));
+ 			break;
+ 		case kAudioLevelControlPropertyDecibelRange:
+ 			v.u.range.mMinimum = -VOLUME_RANGE_DB;
+@@ -557,15 +571,19 @@
+ 		case PROP_VIRTUAL_MASTER_VOL:
+ 			if (d->object == OBJECT_SPEAKER && speaker_output_scope(scope)) {
+ 				FLOAT(volume);
++			} else if (d->object == OBJECT_RECEIVER && speaker_output_scope(scope)) {
++				FLOAT(receiver_volume);
+ 			}
+ 			break;
+ 		case kAudioDevicePropertyVolumeDecibels:
+ 			if (d->object == OBJECT_SPEAKER && speaker_output_scope(scope)) {
+ 				FLOAT(scalar_to_db(volume));
++			} else if (d->object == OBJECT_RECEIVER && speaker_output_scope(scope)) {
++				FLOAT(scalar_to_db(receiver_volume));
+ 			}
+ 			break;
+ 		case kAudioDevicePropertyVolumeRangeDecibels:
+-			if (d->object == OBJECT_SPEAKER && speaker_output_scope(scope)) {
++			if ((d->object == OBJECT_SPEAKER || d->object == OBJECT_RECEIVER) && speaker_output_scope(scope)) {
+ 				v.u.range.mMinimum = -VOLUME_RANGE_DB;
+ 				v.u.range.mMaximum = 0;
+ 				v.size = sizeof(AudioValueRange);
+@@ -574,6 +592,8 @@
+ 		case kAudioDevicePropertyMute:
+ 			if (d->object == OBJECT_SPEAKER && speaker_output_scope(scope)) {
+ 				WORD(speaker_muted);
++			} else if (d->object == OBJECT_RECEIVER && speaker_output_scope(scope)) {
++				WORD(receiver_muted);
+ 			}
+ 			break;
+ 		case kAudioDevicePropertyDeviceIsRunning:
+@@ -591,6 +611,9 @@
+ 			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_SPEAKER) {
+ 				LIST(OBJECT_SPEAKER_VOLUME);
+ 			}
++			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_RECEIVER) {
++				LIST(OBJECT_RECEIVER_VOLUME);
++			}
+ 			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
+ 				LIST(OBJECT_CODEC_SOURCE);
+ 			}
+@@ -599,6 +622,9 @@
+ 		case kAudioObjectPropertyControlList:
+ 			if (d->object == OBJECT_SPEAKER) {
+ 				LIST(OBJECT_SPEAKER_VOLUME);
++			}
++			if (d->object == OBJECT_RECEIVER) {
++				LIST(OBJECT_RECEIVER_VOLUME);
+ 			}
+ 			if (d->object == OBJECT_CODEC) {
+ 				LIST(OBJECT_CODEC_SOURCE);
+@@ -615,7 +641,7 @@
+ 			break;
+ 		case kAudioDevicePropertyPreferredChannelsForStereo:
+ 			v.u.words[0] = 1;
+-			v.u.words[1] = 2;
++			v.u.words[1] = d->output_channels >= 2 ? 2 : 1;     /* a mono device has only channel 1 */
+ 			v.size = 2 * sizeof(UInt32);
+ 			break;
+ 		case kAudioDevicePropertyZeroTimeStampPeriod:
+@@ -637,7 +663,8 @@
+ 			WORD(object == d->input);
+ 			break;
+ 		case kAudioStreamPropertyTerminalType:
+-			WORD(object == d->input ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
++			WORD(object == d->input ? kAudioStreamTerminalTypeMicrophone :
++			    d->object == OBJECT_RECEIVER ? kAudioStreamTerminalTypeReceiver : kAudioStreamTerminalTypeSpeaker);
+ 			break;
+ 		case kAudioStreamPropertyStartingChannel:
+ 			WORD(1);
+@@ -722,7 +749,7 @@
+ 		return kAudioHardwareUnknownPropertyError;
+ 	}
+ 	/* the rate and the formats can be "set", to the ones there are; the volume can be set */
+-	if (object == OBJECT_SPEAKER_VOLUME) {
++	if (object == OBJECT_SPEAKER_VOLUME || object == OBJECT_RECEIVER_VOLUME) {
+ 		*settable = address->mSelector == kAudioLevelControlPropertyScalarValue ||
+ 		    address->mSelector == kAudioLevelControlPropertyDecibelValue;
+ 	} else if (object == OBJECT_CODEC_SOURCE) {
+@@ -732,7 +759,7 @@
+ 	} else if (object == d->object) {
+ 		if (!actuator_is_property_settable(object, address, settable)) {
+ 			*settable = address->mSelector == kAudioDevicePropertyNominalSampleRate ||
+-			    (d->object == OBJECT_SPEAKER && speaker_output_scope(address->mScope) &&
++			    ((d->object == OBJECT_SPEAKER || d->object == OBJECT_RECEIVER) && speaker_output_scope(address->mScope) &&
+ 			    (address->mSelector == kAudioDevicePropertyVolumeScalar ||
+ 			    address->mSelector == PROP_VIRTUAL_MASTER_VOL ||
+ 			    address->mSelector == kAudioDevicePropertyVolumeDecibels ||
+@@ -767,7 +794,8 @@
+ 	if (address == NULL || size == NULL || data == NULL || !has_property(driver, object, client, address)) {
+ 		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
+ 	}
+-	if (object == OBJECT_SPEAKER_VOLUME && (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
++	if ((object == OBJECT_SPEAKER_VOLUME || object == OBJECT_RECEIVER_VOLUME) &&
++	    (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
+ 	    address->mSelector == kAudioLevelControlPropertyConvertDecibelsToScalar)) {
+ 		/* what is in the buffer, converted where it is */
+ 		if (room < sizeof(Float32)) {
+@@ -818,14 +846,16 @@
+ 			return actuator_status;
+ 		}
+ 	}
+-	if (object == OBJECT_SPEAKER_VOLUME ||
+-	    (object == OBJECT_SPEAKER && (address->mSelector == kAudioDevicePropertyVolumeScalar ||
++	if (object == OBJECT_SPEAKER_VOLUME || object == OBJECT_RECEIVER_VOLUME ||
++	    ((object == OBJECT_SPEAKER || object == OBJECT_RECEIVER) &&
++	    (address->mSelector == kAudioDevicePropertyVolumeScalar ||
+ 	    address->mSelector == PROP_VIRTUAL_MASTER_VOL ||
+ 	    address->mSelector == kAudioDevicePropertyVolumeDecibels))) {
+ 		AudioObjectPropertyAddress changed[2] = {
+ 			{ kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, 0 },
+ 			{ kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, 0 },
+ 		};
++		bool receiver = object == OBJECT_RECEIVER_VOLUME || object == OBJECT_RECEIVER;
+ 		Float32 wanted;
+ 
+ 		if (size != sizeof(Float32)) {
+@@ -836,34 +866,50 @@
+ 		    address->mSelector == kAudioDevicePropertyVolumeDecibels) ? db_to_scalar(wanted) :
+ 		    wanted < 0 ? 0 : wanted > 1 ? 1 : wanted;
+ 		pthread_mutex_lock(&lock);
+-		volume = wanted;
+-		volume_to_kernel();
++		if (receiver) {
++			receiver_volume = wanted;
++		} else {
++			volume = wanted;
++			volume_to_kernel();
++		}
+ 		pthread_mutex_unlock(&lock);
++		if (receiver) {
++			say("redwood: audio: the receiver volume is %.3f: %s%.1f dB under the loudest\n", wanted,
++			    receiver_muted ? "muted; " : "", -scalar_to_db(wanted));
++		}
+ 		if (host != NULL) {
+ 			AudioObjectPropertyAddress dev_changed[3] = {
+ 				{ kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, 0 },
+ 				{ PROP_VIRTUAL_MASTER_VOL, kAudioObjectPropertyScopeOutput, 0 },
+ 				{ kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput, 0 },
+ 			};
+-			host->PropertiesChanged(host, OBJECT_SPEAKER_VOLUME, 2, changed);
+-			host->PropertiesChanged(host, OBJECT_SPEAKER, 3, dev_changed);
++			host->PropertiesChanged(host, receiver ? OBJECT_RECEIVER_VOLUME : OBJECT_SPEAKER_VOLUME, 2, changed);
++			host->PropertiesChanged(host, receiver ? OBJECT_RECEIVER : OBJECT_SPEAKER, 3, dev_changed);
+ 		}
+ 		return 0;
+ 	}
+-	if (object == OBJECT_SPEAKER && address->mSelector == kAudioDevicePropertyMute) {
++	if ((object == OBJECT_SPEAKER || object == OBJECT_RECEIVER) && address->mSelector == kAudioDevicePropertyMute) {
+ 		AudioObjectPropertyAddress mute_changed = {
+ 			kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0
+ 		};
++		bool receiver = object == OBJECT_RECEIVER;
+ 
+ 		if (size != sizeof(UInt32)) {
+ 			return kAudioHardwareBadPropertySizeError;
+ 		}
+ 		pthread_mutex_lock(&lock);
+-		speaker_muted = *(const UInt32 *)data != 0 ? 1u : 0u;
+-		volume_to_kernel();
++		if (receiver) {
++			receiver_muted = *(const UInt32 *)data != 0 ? 1u : 0u;
++		} else {
++			speaker_muted = *(const UInt32 *)data != 0 ? 1u : 0u;
++			volume_to_kernel();
++		}
+ 		pthread_mutex_unlock(&lock);
++		if (receiver) {
++			say("redwood: audio: the receiver is %s\n", receiver_muted ? "muted" : "unmuted");
++		}
+ 		if (host != NULL) {
+-			host->PropertiesChanged(host, OBJECT_SPEAKER, 1, &mute_changed);
++			host->PropertiesChanged(host, receiver ? OBJECT_RECEIVER : OBJECT_SPEAKER, 1, &mute_changed);
+ 		}
+ 		return 0;
+ 	}
+@@ -909,9 +955,23 @@
+ 		d->periods = 0;
+ 		d->seed++;
+ 		if (d->object == OBJECT_SPEAKER) {
++			uint32_t route = REDWOOD_AUDIO_ROUTE_SPEAKER;
++
+ 			written = refused = 0;
++			if (sink >= 0 && ioctl(sink, REDWOOD_AUDIO_SET_ROUTE, &route) < 0) {
++				say("redwood: audio: the speaker route could not be given to the kernel (%s)\n", strerror(errno));
++			}
+ 			say("redwood: audio: playing\n");
+ 		}
++		if (d->object == OBJECT_RECEIVER) {
++			uint32_t route = REDWOOD_AUDIO_ROUTE_RECEIVER;
++
++			receiver_written = receiver_refused = 0;
++			if (sink >= 0 && ioctl(sink, REDWOOD_AUDIO_SET_ROUTE, &route) < 0) {
++				say("redwood: audio: the receiver route could not be given to the kernel (%s)\n", strerror(errno));
++			}
++			say("redwood: audio: receiver playing\n");
++		}
+ 		if (d->object == OBJECT_CODEC) {
+ 			codec_open();
+ 		}
+@@ -935,6 +995,10 @@
+ 		} else if (d->object == OBJECT_SPEAKER) {
+ 			say("redwood: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / REDWOOD_AUDIO_RATE,
+ 			    written % REDWOOD_AUDIO_RATE * 100 / REDWOOD_AUDIO_RATE, refused, REDWOOD_AUDIO_DEVICE);
++		} else if (d->object == OBJECT_RECEIVER) {
++			say("redwood: audio: receiver stopped after %llu.%02llu s (%llu frames not taken by %s)\n",
++			    receiver_written / REDWOOD_AUDIO_RATE, receiver_written % REDWOOD_AUDIO_RATE * 100 / REDWOOD_AUDIO_RATE,
++			    receiver_refused, REDWOOD_AUDIO_DEVICE);
+ 		}
+ 	}
+ 	pthread_mutex_unlock(&lock);
+@@ -986,7 +1050,40 @@
+ 	return 0;
+ }
+ 
++/*
++ * The earpiece's output is one channel; the kernel's /dev/redwood-audio takes stereo frames (the
++ * top amplifier 0x42 reads I2S slot 1, so both slots carry the same sample). Copy each mono sample
++ * to left and right in chunks of 512 frames, so the stack buffer is small however long the HAL's
++ * buffer is.
++ */
++#define RECEIVER_CHUNK_FRAMES   512
++
+ static OSStatus
++receiver_write(const int16_t *samples, UInt32 frames)
++{
++	int16_t stereo[RECEIVER_CHUNK_FRAMES * 2];
++
++	for (UInt32 done = 0; done < frames;) {
++		UInt32 n = frames - done < RECEIVER_CHUNK_FRAMES ? frames - done : RECEIVER_CHUNK_FRAMES;
++		size_t wanted = (size_t)n * REDWOOD_AUDIO_FRAME;
++		ssize_t bytes;
++
++		for (UInt32 i = 0; i < n; i++) {
++			stereo[2 * i] = samples[done + i];
++			stereo[2 * i + 1] = samples[done + i];
++		}
++		bytes = sink < 0 ? -1 : write(sink, stereo, wanted);
++		receiver_written += n;
++		if (bytes < 0 || (size_t)bytes != wanted) {
++			receiver_refused += n - (bytes > 0 ? (UInt64)bytes / REDWOOD_AUDIO_FRAME : 0) + (frames - done - n);
++			return kAudioHardwareUnspecifiedError;
++		}
++		done += n;
++	}
++	return 0;
++}
++
++static OSStatus
+ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, AudioObjectID stream,
+     __unused UInt32 client, UInt32 operation, UInt32 frames, __unused const AudioServerPlugInIOCycleInfo *cycle, void *buffer,
+     __unused void *secondary)
+@@ -1003,6 +1100,8 @@
+ 		memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
+ 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
+ 		actuator_write(buffer, frames);
++	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_RECEIVER_OUTPUT) {
++		return receiver_write(buffer, frames);
+ 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
+ 		/* Report incomplete writes to the HAL without retrying on its real-time thread. */
+ 		size_t wanted = (size_t)frames * REDWOOD_AUDIO_FRAME;
+--- a/redwood_audio.h
++++ b/redwood_audio.h
+@@ -37,6 +37,26 @@
+ };
+ #define REDWOOD_AUDIO_SET_VOLUME _IOW('r', 1, struct redwood_audio_volume)
+ 
++struct redwood_swift_clock_patch {
++	uint64_t slot_a_address;
++	uint64_t slot_b_address;
++	uint64_t hz_applied;
++	uint32_t status;
++	uint32_t reserved;
++};
++#define REDWOOD_AUDIO_PATCH_SWIFT_CLOCK _IOWR('r', 3, struct redwood_swift_clock_patch)
++
++/*
++ * ioctl(REDWOOD_AUDIO_SET_ROUTE): which output the sound is for on the phone -- the bottom+top
++ * speakers (0) or the earpiece on the top amplifier only, with GPIO67 high (1). The plug-in
++ * "Receiver" device asks for the earpiece the first time it starts playing, and "Speaker" asks
++ * for the speakers again when it starts. ('r', 2: 'r', 1 is the volume and 'r', 3 the Swift
++ * clock patch above.)
++ */
++#define REDWOOD_AUDIO_ROUTE_SPEAKER     0u
++#define REDWOOD_AUDIO_ROUTE_RECEIVER    1u
++#define REDWOOD_AUDIO_SET_ROUTE         _IOW('r', 2, uint32_t)
++
+ #ifdef KERNEL
+ #include <stdbool.h>
+ 
+@@ -49,6 +69,8 @@
+ void redwood_audio_set_sink(const char *name, redwood_audio_sink_t sink);
+ /* The volume iOS has set last (REDWOOD_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
+ bool redwood_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
++/* The output route iOS set last (REDWOOD_AUDIO_SET_ROUTE): false if it has set none; *generation counts the settings. */
++bool redwood_audio_route(uint32_t *route, uint32_t *generation);
+ void redwood_audio_init(void);
+ void redwood_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
+ void redwood_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */

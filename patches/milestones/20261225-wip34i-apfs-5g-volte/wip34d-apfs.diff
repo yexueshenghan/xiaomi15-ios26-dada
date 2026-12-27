@@ -1,0 +1,259 @@
+# wip34d-apfs kernel / init / ramdisk config diff
+# generated 2026-12-25 (macOS, Claude CLI); bases: /tmp/wip34d-pre/ and /tmp/wip34c-ramdisk-root/
+# kernel: pexpert/gen/annibale_boot_defaults.h
+--- a/annibale_boot_defaults.h
++++ b/pexpert/gen/annibale_boot_defaults.h
+@@ -5,6 +5,7 @@
+ 	"adreno8=23 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 adreno8_keep=1 adreno8_return=0 " \
+ 	"adreno8_speed=14 adreno8_secure_preflight=4 gpu_log=0 gpu_coherent=1 metal=1 " \
+ 	"fbwidth=1206 fbheight=0 fbpitch=460 fb_threads=2 fb_flip=2 fb_beat=0 fb_hz=120 fb_ca_hz=120 " \
+-	"fb_idle_probe=3 fb_dcs=4 "
++	"fb_idle_probe=3 fb_dcs=4 " \
++	"touch_poll_us=2000 touch_spi_hz=12000000 dadabt_fake=0x2074,0x207d,0x2031,0x2024,0x204a "
+ 
+ #endif /* _ANNIBALE_BOOT_DEFAULTS_H */
+
+# init: /tmp/wip34-init/init.c and libmini (vs /tmp/wip34d-pre/)
+--- a/init.c
++++ b/init.c
+@@ -2092,6 +2092,11 @@
+ 				    (void *)"/redwood/LaunchAngels") == 0;
+ 				check(ok, "DSU bind /redwood/LaunchAngels on /System/Library/LaunchAngels");
+ 			}
++			if (stat("/redwood/xpc", &st) == 0) {
++				int ok = mount("bindfs", "/System/Library/xpc", MNT_RDONLY,
++				    (void *)"/redwood/xpc") == 0;
++				check(ok, "DSU bind /redwood/xpc on /System/Library/xpc");
++			}
+ 			{
+ 				static const char pre_src[] = "/redwood/726564776F6F640000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+ 				static const char pre_dst[] = "/private/preboot/726564776F6F640000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+# ramdisk: etc/inject.conf (wip34c -> wip34d)
+--- a/etc/inject.conf
++++ b/etc/inject.conf
+@@ -1 +1 @@
+-/redwood/lib/libredwood26.dylib backboardd SpringBoard PosterBoard; /redwood/lib/libredwood26_settings.dylib Preferences SpringBoard Spotlight; /redwood/lib/libredwood26_persona.dylib lsd runningboardd containermanagerd containermanagerd_system installd installcoordinationd com.apple.MobileInstallationHelperService PosterBoard MobileSafari com.apple.WebKit.WebContent com.apple.WebKit.GPU com.apple.WebKit.Networking SpringBoard backboardd PhotosPicker PhotosPosterProvider assetsd ScreenshotServicesService MobileSlideShow Photos fileproviderd LocalStorageFileProvider Files com.apple.DocumentManagerCore.Downloads Downloads com.apple.BrowserEngineKit.Intermediary Intermediary cameracaptured; /redwood/lib/libredwood_torch.dylib cameracaptured mediaserverd; /redwood/lib/libannibale-bb.dylib CommCenter
++/redwood/lib/libredwood26.dylib backboardd SpringBoard PosterBoard; /redwood/lib/libredwood26_settings.dylib Preferences SpringBoard Spotlight; /redwood/lib/libredwood26_persona.dylib backboardd; /redwood/lib/libredwood_torch.dylib cameracaptured mediaserverd; /redwood/lib/libannibale-bb.dylib CommCenter
+
+# ramdisk: etc/rc (wip34c -> wip34d)
+--- a/etc/rc
++++ b/etc/rc
+@@ -3,5 +3,4 @@
+ /redwood/bin/bbfw_extract /usr/standalone/update/Mav25.Release.bbfw /private/var/redwood/baseband/Mav25
+ /redwood/bin/cc_patch /System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter /private/var/redwood/baseband/CommCenter
+ /redwood/bin/dada-bb-prefs
+-/usr/libexec/usermanagerd --init
+ exec /sbin/launchd.ios
+
+# ramdisk: manifest diff (sorted, wip34c -> wip34d)
+--- a/ramdisk.manifest (wip34c)
++++ b/ramdisk.manifest (wip34d)
+@@ -32,23 +32,51 @@
+ 100644	0	0	ExtraLaunchDaemons/com.apple.safarifetcherd.plist
+ 100644	0	0	ExtraLaunchDaemons/com.apple.webinspectord.plist
+ 100644	0	0	ExtraLaunchDaemons/com.apple.webkit.webpushd.plist
++100644	0	0	LaunchAngels/com.apple.AccessibilityUIServer.plist
++100644	0	0	LaunchAngels/com.apple.AccessorySetupUI.plist
++100644	0	0	LaunchAngels/com.apple.AppDistributionLaunchAngel.plist
++100644	0	0	LaunchAngels/com.apple.CameraOverlayAngel.plist
++100644	0	0	LaunchAngels/com.apple.ClockAngel.plist
++100644	0	0	LaunchAngels/com.apple.GameOverlayUI.plist
++100644	0	0	LaunchAngels/com.apple.HangHUD.plist
++100644	0	0	LaunchAngels/com.apple.IOUIAngel.plist
++100644	0	0	LaunchAngels/com.apple.InputUI.plist
++100644	0	0	LaunchAngels/com.apple.LocalAuthenticationUIService.plist
++100644	0	0	LaunchAngels/com.apple.MXUIService.plist
++100644	0	0	LaunchAngels/com.apple.MediaRemoteUI.plist
++100644	0	0	LaunchAngels/com.apple.MomentsUIService.plist
++100644	0	0	LaunchAngels/com.apple.MusicKit.UI.plist
++100644	0	0	LaunchAngels/com.apple.NFCUISceneService.plist
++100644	0	0	LaunchAngels/com.apple.PassbookUISceneService.plist
++100644	0	0	LaunchAngels/com.apple.PosterBoard.plist
++100644	0	0	LaunchAngels/com.apple.ProximityReaderSceneUI.plist
++100644	0	0	LaunchAngels/com.apple.SESUIServiceApp.plist
++100644	0	0	LaunchAngels/com.apple.ScreenContinuityShell.plist
++100644	0	0	LaunchAngels/com.apple.ShortcutsUI.plist
++100644	0	0	LaunchAngels/com.apple.StoreKitUISceneService.plist
++100644	0	0	LaunchAngels/com.apple.UIKit.OverlayUI.plist
++100644	0	0	LaunchAngels/com.apple.accessibility.MagnifierAngel.plist
++100644	0	0	LaunchAngels/com.apple.activityprogress.activityprogressui.plist
++100644	0	0	LaunchAngels/com.apple.livetranscriptionui.plist
++100644	0	0	LaunchAngels/com.apple.networkendpointpickerui.plist
++100644	0	0	LaunchAngels/com.apple.replaykitangel.plist
+ 100644	0	0	LaunchAngels/com.apple.sharing.airdropui.plist
+ 100644	0	0	LaunchAngels/com.apple.sharinguiservice.plist
++100644	0	0	LaunchAngels/com.apple.systemactions.plist
++100644	0	0	LaunchAngels/com.apple.systemvoiceassistant.plist
+ 100644	0	0	LaunchDaemons/com.apple.ABDatabaseDoctor.plist
+-100644	0	0	LaunchDaemons/com.apple.AccessibilityUIServer.plist
+-100644	0	0	LaunchDaemons/com.apple.AccessorySetupUI.plist
+ 100644	0	0	LaunchDaemons/com.apple.AdminLite.plist
+-100644	0	0	LaunchDaemons/com.apple.AppDistributionLaunchAngel.plist
+ 100644	0	0	LaunchDaemons/com.apple.AppSSODaemon.plist
+ 100644	0	0	LaunchDaemons/com.apple.Archetype.textcontextd.plist
+ 100644	0	0	LaunchDaemons/com.apple.BarcodeSupport.BarcodeNotificationService.plist
+ 100644	0	0	LaunchDaemons/com.apple.BlueTool.plist
+ 100644	0	0	LaunchDaemons/com.apple.CallHistorySyncHelper.plist
+-100644	0	0	LaunchDaemons/com.apple.CameraOverlayAngel.plist
+ 100644	0	0	LaunchDaemons/com.apple.CarPlayApp.plist
+ 100644	0	0	LaunchDaemons/com.apple.ClarityBoard.plist
+ 100644	0	0	LaunchDaemons/com.apple.ClipServices.clipserviced.plist
+-100644	0	0	LaunchDaemons/com.apple.ClockAngel.plist
++100644	0	0	LaunchDaemons/com.apple.CommCenter.plist
++100644	0	0	LaunchDaemons/com.apple.CommCenterMobileHelper.plist
++100644	0	0	LaunchDaemons/com.apple.CommCenterRootHelper.plist
+ 100644	0	0	LaunchDaemons/com.apple.CoreAuthentication.daemon.plist
+ 100644	0	0	LaunchDaemons/com.apple.DataDetectorsSourceAccess.plist
+ 100644	0	0	LaunchDaemons/com.apple.DesktopServicesHelper.plist
+@@ -58,63 +86,44 @@
+ 100644	0	0	LaunchDaemons/com.apple.FileProvider.plist
+ 100644	0	0	LaunchDaemons/com.apple.GSSCred.plist
+ 100644	0	0	LaunchDaemons/com.apple.GameController.gamecontrollerd.plist
+-100644	0	0	LaunchDaemons/com.apple.GameOverlayUI.plist
+-100644	0	0	LaunchDaemons/com.apple.HangHUD.plist
+ 100644	0	0	LaunchDaemons/com.apple.IOAccelMemoryInfoCollector.plist
+-100644	0	0	LaunchDaemons/com.apple.IOUIAngel.plist
+-100644	0	0	LaunchDaemons/com.apple.InputUI.plist
+-100644	0	0	LaunchDaemons/com.apple.LocalAuthenticationUIService.plist
+ 100644	0	0	LaunchDaemons/com.apple.MTLAssetUpgraderD.plist
+-100644	0	0	LaunchDaemons/com.apple.MXUIService.plist
+ 100644	0	0	LaunchDaemons/com.apple.ManagedSettingsAgent.plist
+ 100644	0	0	LaunchDaemons/com.apple.Maps.mapssyncd.plist
+ 100644	0	0	LaunchDaemons/com.apple.Maps.pushdaemon.plist
+-100644	0	0	LaunchDaemons/com.apple.MediaRemoteUI.plist
+ 100644	0	0	LaunchDaemons/com.apple.MobileFileIntegrity.plist
+ 100644	0	0	LaunchDaemons/com.apple.MobileInternetSharing.plist
+-100644	0	0	LaunchDaemons/com.apple.MomentsUIService.plist
+-100644	0	0	LaunchDaemons/com.apple.MusicKit.UI.plist
+-100644	0	0	LaunchDaemons/com.apple.NFCUISceneService.plist
+ 100644	0	0	LaunchDaemons/com.apple.NetworkLinkConditioner.plist
+ 100644	0	0	LaunchDaemons/com.apple.OTACrashCopier.plist
+ 100644	0	0	LaunchDaemons/com.apple.OTATaskingAgent.plist
+-100644	0	0	LaunchDaemons/com.apple.PassbookUISceneService.plist
+ 100644	0	0	LaunchDaemons/com.apple.PerformanceTrace.ptpassivecollectiond.plist
+ 100644	0	0	LaunchDaemons/com.apple.PointerUI.pointeruid.plist
+-100644	0	0	LaunchDaemons/com.apple.PosterBoard.plist
+ 100644	0	0	LaunchDaemons/com.apple.PowerUIAgent.plist
+ 100644	0	0	LaunchDaemons/com.apple.ProxiedCrashCopier.ProxyingDevice.plist
+-100644	0	0	LaunchDaemons/com.apple.ProximityReaderSceneUI.plist
+ 100644	0	0	LaunchDaemons/com.apple.PurpleReverseProxy.plist
+ 100644	0	0	LaunchDaemons/com.apple.RemoteManagementAgent.plist
+ 100644	0	0	LaunchDaemons/com.apple.ReportCrash.plist
+ 100644	0	0	LaunchDaemons/com.apple.ReportMemoryException.plist
+ 100644	0	0	LaunchDaemons/com.apple.ReportSystemMemory.plist
+ 100644	0	0	LaunchDaemons/com.apple.SCHelper.plist
+-100644	0	0	LaunchDaemons/com.apple.SESUIServiceApp.plist
+ 100644	0	0	LaunchDaemons/com.apple.Safari.History.plist
+ 100644	0	0	LaunchDaemons/com.apple.Safari.SafeBrowsing.Service.plist
+ 100644	0	0	LaunchDaemons/com.apple.SafariBookmarksSyncAgent.plist
+-100644	0	0	LaunchDaemons/com.apple.ScreenContinuityShell.plist
+ 100644	0	0	LaunchDaemons/com.apple.ScreenTimeAgent.plist
+ 100644	0	0	LaunchDaemons/com.apple.ScreenTimeSettingsAgent.plist
+ 100644	0	0	LaunchDaemons/com.apple.SecureBackupDaemon.plist
+-100644	0	0	LaunchDaemons/com.apple.ShortcutsUI.plist
+ 100644	0	0	LaunchDaemons/com.apple.SiriTTSTrainingAgent.plist
+ 100644	0	0	LaunchDaemons/com.apple.SpringBoard.plist
+ 100644	0	0	LaunchDaemons/com.apple.StatusKitAgent.plist
+-100644	0	0	LaunchDaemons/com.apple.StoreKitUISceneService.plist
+ 100644	0	0	LaunchDaemons/com.apple.SyncAgent.plist
+ 100644	0	0	LaunchDaemons/com.apple.TextInput.kbd.plist
+ 100644	0	0	LaunchDaemons/com.apple.ThreadCommissionerService.plist
+-100644	0	0	LaunchDaemons/com.apple.UIKit.OverlayUI.plist
+ 100644	0	0	LaunchDaemons/com.apple.UsageTrackingAgent.plist
+ 100644	0	0	LaunchDaemons/com.apple.UserEventAgent-System.plist
+ 100644	0	0	LaunchDaemons/com.apple.VoiceOverTouch.plist
+ 100644	0	0	LaunchDaemons/com.apple.WirelessRadioManager.plist
+ 100644	0	0	LaunchDaemons/com.apple.abm-helper.plist
+ 100644	0	0	LaunchDaemons/com.apple.absd.plist
+-100644	0	0	LaunchDaemons/com.apple.accessibility.MagnifierAngel.plist
+ 100644	0	0	LaunchDaemons/com.apple.accessibility.axassetsd.plist
+ 100644	0	0	LaunchDaemons/com.apple.accessibility.heard.plist
+ 100644	0	0	LaunchDaemons/com.apple.accessibility.motiontrackingd.plist
+@@ -123,7 +132,6 @@
+ 100644	0	0	LaunchDaemons/com.apple.accessoryupdaterd.plist
+ 100644	0	0	LaunchDaemons/com.apple.accountsd.plist
+ 100644	0	0	LaunchDaemons/com.apple.activityawardsd.plist
+-100644	0	0	LaunchDaemons/com.apple.activityprogress.activityprogressui.plist
+ 100644	0	0	LaunchDaemons/com.apple.activitysharingd.plist
+ 100644	0	0	LaunchDaemons/com.apple.adid.plist
+ 100644	0	0	LaunchDaemons/com.apple.aeroml.intentrecommend.intentrecommendd.plist
+@@ -180,6 +188,7 @@
+ 100644	0	0	LaunchDaemons/com.apple.biomesyncd.plist
+ 100644	0	0	LaunchDaemons/com.apple.bird.plist
+ 100644	0	0	LaunchDaemons/com.apple.bluetoothaudiod.plist
++100644	0	0	LaunchDaemons/com.apple.bluetoothd.plist
+ 100644	0	0	LaunchDaemons/com.apple.bluetoothuiservice.plist
+ 100644	0	0	LaunchDaemons/com.apple.bluetoothuserd.plist
+ 100644	0	0	LaunchDaemons/com.apple.bookassetd.plist
+@@ -433,7 +442,6 @@
+ 100644	0	0	LaunchDaemons/com.apple.nearbyd.plist
+ 100644	0	0	LaunchDaemons/com.apple.nehelper-embedded.plist
+ 100644	0	0	LaunchDaemons/com.apple.nesessionmanager.plist
+-100644	0	0	LaunchDaemons/com.apple.networkendpointpickerui.plist
+ 100644	0	0	LaunchDaemons/com.apple.networkserviceproxy.plist
+ 100644	0	0	LaunchDaemons/com.apple.newsd.plist
+ 100644	0	0	LaunchDaemons/com.apple.nexusd.plist
+@@ -480,7 +488,6 @@
+ 100644	0	0	LaunchDaemons/com.apple.remoted.plist
+ 100644	0	0	LaunchDaemons/com.apple.remotemanagementd.plist
+ 100644	0	0	LaunchDaemons/com.apple.replayd.plist
+-100644	0	0	LaunchDaemons/com.apple.replaykitangel.plist
+ 100644	0	0	LaunchDaemons/com.apple.replicatord.plist
+ 100644	0	0	LaunchDaemons/com.apple.reversetemplated.plist
+ 100644	0	0	LaunchDaemons/com.apple.revisiond.plist
+@@ -546,10 +553,8 @@
+ 100644	0	0	LaunchDaemons/com.apple.sysdiagnose_helper.plist
+ 100644	0	0	LaunchDaemons/com.apple.syslogd.plist
+ 100644	0	0	LaunchDaemons/com.apple.sysmond.darwinos.plist
+-100644	0	0	LaunchDaemons/com.apple.systemactions.plist
+ 100644	0	0	LaunchDaemons/com.apple.systemstatusd-nonui.plist
+ 100644	0	0	LaunchDaemons/com.apple.systemstatusd.plist
+-100644	0	0	LaunchDaemons/com.apple.systemvoiceassistant.plist
+ 100644	0	0	LaunchDaemons/com.apple.tailspind.plist
+ 100644	0	0	LaunchDaemons/com.apple.tccd.plist
+ 100644	0	0	LaunchDaemons/com.apple.telephonyutilities.callservicesd.plist
+@@ -746,6 +751,8 @@
+ 100644	0	0	var/preferences/SystemConfiguration/preferences.plist
+ 100644	0	0	xpc/extensions.plist
+ 100644	0	0	xpc/extensions.plist.sig
++100644	0	0	xpc/foreground_user_endpoints.plist
++100644	0	0	xpc/launchd.plist
+ 100664	0	0	etc/inject.conf
+ 100664	0	0	etc/motd
+ 100664	0	0	lib/RedwoodAudio.driver/Info.plist
+@@ -905,6 +912,7 @@
+ 40755	0	0	var/mc
+ 40755	0	0	var/preferences
+ 40755	0	0	var/preferences/SystemConfiguration
++40755	0	0	xpc
+ 40775	0	0	bin
+ 40775	0	0	dev
+ 40775	0	0	empty
+@@ -927,5 +935,4 @@
+ 40775	0	0	var/root/Library
+ 40775	0	0	var/root/Library/Preferences
+ 40775	0	0	var/root/Library/Preferences/ByHost
+-40775	0	0	xpc
+ 40777	0	0	lib/RedwoodMetal.bundle
+
+# ramdisk: generated xpc/launchd.plist summary
+top-level keys (unchanged set): ['AppExtensions', 'LaunchDaemons', 'AppRemovalServices', 'SystemLibraryTreeState', 'Symlinks', 'VersionNumber']
+AppExtensions: original 733 -> new 733 (identical=True; LocalStorageFileProvider present=True)
+AppRemovalServices: identical=True
+SystemLibraryTreeState: identical=True
+Symlinks: identical=True
+VersionNumber: identical=True
+LaunchDaemons cache dict: 568 entries {'/System/Library/LaunchDaemons': 536, '/System/Library/LaunchAngels': 32} (all values dict=True)
+new size: 999367 bytes
+
+# XNUP cmdline (wip34c -> wip34d)
+wip34c cmdline (714 bytes): cpus=8 hv_wdt_pet=1 rd=md0 ufs=2 dadatouch=1 touch_poll_us=2000 touch_spi_hz=12000000 dadabuttons=1 caenv=CA_DISABLE_INLINE_SDFS=1 dada_rpmh=1 dadacpu=3 adsp=1 dadaadsp=1 dadagauge=1 dadaamp=1 dadaaudio=2 dadamic=3 dadawifi=4 dadawifi_swctrl=1 dadawifi_antshare=1 dadawifi_credits=1 exec_deny=PerfPowerServices,nearbyd,spaceattributiond,gpsd,AssetCacheLocatorService,powerlogHelperd,analyticsd bootcpu=2 dadahaptic=1 dada=1 dadacpu_profile=2 epoch=1797309520 vm_compression_limit=262144 psci_idle=2 core0_idle=2 dadabt=4 btnolpcore=1 dadabt_fake=0x2074,0x207d,0x2031,0x2024,0x204a ufs_native=1 ufs_write=1 var_fs=apfs gpu_recover=1 torch=3 torch_max_s=120 mpss_probe=5 bb=1 bb_efs=1 bb_ipa=1 dada_cc=1 dada_slot=1
+wip34d cmdline (656 bytes): cpus=8 hv_wdt_pet=1 rootdev=md0 launchd_unsecure_cache=1 ufs=2 dadatouch=1 dadabuttons=1 caenv=CA_DISABLE_INLINE_SDFS=1 dada_rpmh=1 dadacpu=3 adsp=1 dadaadsp=1 dadagauge=1 dadaamp=1 dadaaudio=2 dadamic=3 dadawifi=4 dadawifi_swctrl=1 dadawifi_antshare=1 dadawifi_credits=1 exec_deny=PerfPowerServices,nearbyd,spaceattributiond,gpsd,AssetCacheLocatorService,powerlogHelperd,analyticsd bootcpu=2 dadahaptic=1 dada=1 dadacpu_profile=2 epoch=1797309520 vm_compression_limit=262144 psci_idle=2 core0_idle=2 dadabt=4 btnolpcore=1 ufs_native=1 ufs_write=1 var_fs=apfs gpu_recover=1 torch=3 torch_max_s=120 mpss_probe=5 bb=1 bb_efs=1 bb_ipa=1 dada_cc=1 dada_slot=1
+changes: 'rd=md0' -> 'rootdev=md0 launchd_unsecure_cache=1'; removed 'touch_poll_us=2000', 'touch_spi_hz=12000000', 'dadabt_fake=0x2074,0x207d,0x2031,0x2024,0x204a' (now compiled into ANNIBALE_BOOT_DEFAULTS)
+
+# artifacts (sha256)
+kernel: <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837 19724360 bytes sha256=a04bc8e1bf1c3dc94175e18f6632e26930c8f557cac78681aee02c8ed20345d7
+init: /tmp/wip34-init/init 87664 bytes sha256=fc7b0fa0acef0af076d730c71357bd3d858fbddbae1004e348373266eba5b9e9
+ramdisk apfs: <HOME>/ios26-dada-work/mac-kit-bb-pref/out/ramdisk-k90stack-pref-wip34d-apfs.apfs 73199616 bytes sha256=e870c8e66fb897869445c04bc4e8c3bc58e642492e6ffcdae9ea535f53c9f2d0
+payload: <WORKSPACE>/Xiaomi15-iOS26-Handoff/scratch/wip26-work/wip34d-apfs.bin 92924744 bytes sha256=5eb60d34eef97d0a195f9d92230d3b7922d2031b724f1a105f628b5fe1e93aeb

@@ -1,0 +1,93 @@
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -5,6 +5,18 @@
+ #ifndef _PEXPERT_ARM_BCM2837_H
+ #define _PEXPERT_ARM_BCM2837_H
+ 
++/*
++ * The hardware timebase of this board is 19.2 MHz (the ARM generic timer's CNTVCT/CNTPCT), while
++ * iOS 26's AudioSession and CoreAudio assume the 24 MHz mach timebase of Apple's own silicon.
++ * With this defined, pe_identify_machine() reports timebase_frequency_hz = 24 MHz and
++ * annibale_timebase_scale_125 = 1, so every hardware tick read is scaled by 5/4
++ * (annibale_hw_ticks_to_mach), every mach tick written to the timer is scaled by 4/5
++ * (annibale_mach_interval_to_hw), mach_absolute_time() ticks at 24 MHz (rtclock_sec_divisor =
++ * 24 MHz, rtclock_timebase_const = 1/1), EL0 reads of CNTVCT stay trapped (user_timebase_type()
++ * == USER_TIMEBASE_NONE) and locore.s serves mach_absolute_time() traps from a 62 ns fast path.
++ */
++#define ANNIBALE_ARM64E_USERLAND   1
++
+ #define NO_MONITOR 1
+ #define NO_ECORE 1
+ 
+--- a/bsd/dev/hakios_dada_touch.c
++++ b/bsd/dev/hakios_dada_touch.c
+@@ -586,7 +586,11 @@
+ static inline void
+ bitbang_wait(void)
+ {
+-	uint64_t until = mach_absolute_time() + bitbang_half_ns / 52;        /* 19.2 MHz ticks, about 52 ns each */
++	uint64_t ns, until;
++
++	/* mach_absolute_time() ticks at the reported timebase (19.2 MHz before wip35c, 24 MHz after) */
++	nanoseconds_to_absolutetime(bitbang_half_ns, &ns);
++	until = mach_absolute_time() + ns;
+ 
+ 	while (mach_absolute_time() < until) {
+ 	}
+
+# ---- ramdisk: wip35a-ramdisk.apfs -> wip35c-ramdisk.apfs (73,199,616 B, sha256 3c91eecca4d9e240a503004eb45c33771fa5ff7d767098fb846693a17cd11448) ----
+# Only these files changed (all other 939 entries byte-identical; manifest 942 lines unchanged):
+#   LaunchDaemons/com.apple.voicememod.plist  (StandardErrorPath=/dev/console, OS_ACTIVITY_DT_MODE=YES)
+#   LaunchDaemons/com.apple.tccd.plist        (StandardErrorPath=/dev/console, was /dev/null)
+#   xpc/launchd.plist                         (the two LaunchDaemons entries above kept identical to the files)
+# com.apple.audiomxd.plist already had StandardErrorPath=/dev/console in wip35a; unchanged, no OS_ACTIVITY_DT_MODE.
+
+--- a/LaunchDaemons/com.apple.voicememod.plist (plistlib -p)
++++ b/LaunchDaemons/com.apple.voicememod.plist (plistlib -p)
+@@ -5,6 +5,7 @@
+     "com.apple.CoreData.CloudKitDebug" => "0"
+     "com.apple.CoreData.XPCDebug" => "0"
+     "NSZombieEnabled" => "NO"
++    "OS_ACTIVITY_DT_MODE" => "YES"
+   }
+   "Label" => "com.apple.voicememod"
+   "MachServices" => {
+@@ -14,7 +15,7 @@
+   }
+   "POSIXSpawnType" => "Adaptive"
+   "Program" => "/System/Library/PrivateFrameworks/VoiceMemos.framework/Support/voicememod"
+-  "StandardErrorPath" => "/dev/null"
++  "StandardErrorPath" => "/dev/console"
+   "StandardOutPath" => "/dev/null"
+   "UserName" => "mobile"
+ }
+--- a/LaunchDaemons/com.apple.tccd.plist (plistlib -p)
++++ b/LaunchDaemons/com.apple.tccd.plist (plistlib -p)
+@@ -13,7 +13,7 @@
+     0 => "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd"
+   ]
+   "PublishesEvents" => "com.apple.tccd.events"
+-  "StandardErrorPath" => "/dev/null"
++  "StandardErrorPath" => "/dev/console"
+   "StandardOutPath" => "/dev/null"
+   "ThrottleInterval" => 1
+   "UserName" => "mobile"
+
+# xpc/launchd.plist: LaunchDaemons entries (python plistlib pprint of the two changed jobs)
+# a: voicememod
+{'EnvironmentVariables': {'NSZombieEnabled': 'NO',
+                          'com.apple.CoreData.CloudKitDebug': '0',
+                          'com.apple.CoreData.XPCDebug': '0'},
+ 'StandardErrorPath': '/dev/null',
+ 'StandardOutPath': '/dev/null'}
+# a: tccd
+{'StandardErrorPath': '/dev/null', 'StandardOutPath': '/dev/null'}
+# b: voicememod
+{'EnvironmentVariables': {'NSZombieEnabled': 'NO',
+                          'OS_ACTIVITY_DT_MODE': 'YES',
+                          'com.apple.CoreData.CloudKitDebug': '0',
+                          'com.apple.CoreData.XPCDebug': '0'},
+ 'StandardErrorPath': '/dev/console',
+ 'StandardOutPath': '/dev/null'}
+# b: tccd
+{'StandardErrorPath': '/dev/console', 'StandardOutPath': '/dev/null'}

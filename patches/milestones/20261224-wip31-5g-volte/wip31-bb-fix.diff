@@ -1,0 +1,512 @@
+--- /tmp/wip28-pre/bsd/dev/hakios_ipa_v55.c	2026-12-22 18:13:50
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/bsd/dev/hakios_ipa_v55.c	2026-12-24 15:16:44
+@@ -28,6 +28,7 @@
+ #include <mach/vm_param.h>
+ #include <net/bpf.h>
+ #include <net/if.h>
++#include <net/if_media.h>
+ #include <net/if_private.h>
+ #include <net/if_types.h>
+ #include <net/kpi_interface.h>
+@@ -328,6 +329,7 @@
+ 	uint8_t  mux_id;
+ 	bool     v4_up;
+ 	bool     v6_up;
++	bool     link_up;
+ 	bool     congested;
+ 	uint64_t congested_since_ms;
+ 	uint32_t mtu;
+@@ -3899,27 +3901,46 @@
+ 		return NULL;
+ 	}
+ 	return &g_ipa.pdp[unit];
++}
++
++static void
++ipa_pdp_link_event(ifnet_t ifp, uint32_t code)
++{
++	_Alignas(struct kern_event_msg) char msg[sizeof(struct kern_event_msg) + sizeof(struct net_event_data)] = { 0 };
++	struct kern_event_msg *hdr = (struct kern_event_msg *)msg;
++	struct net_event_data *ev = (struct net_event_data *)(hdr + 1);
++
++	if (ifp == NULL) {
++		return;
++	}
++	hdr->total_size = sizeof(msg);
++	hdr->vendor_code = KEV_VENDOR_APPLE;
++	hdr->kev_class = KEV_NETWORK_CLASS;
++	hdr->kev_subclass = KEV_DL_SUBCLASS;
++	hdr->event_code = code;
++	ev->if_family = ifnet_family(ifp);
++	ev->if_unit = ifnet_unit(ifp);
++	strlcpy(ev->if_name, ifnet_name(ifp), IFNAMSIZ);
++	ifnet_event(ifp, hdr);
+ }
+ 
+ static errno_t
+ ipa_pdp_demux(__unused ifnet_t interface, mbuf_t data,
+     __unused char *frame_header, protocol_family_t *protocol)
+ {
+-	struct ipa_pdp_ctx *pdp = ipa_pdp_from_ifp(interface);
+-
+ 	while (data != NULL && mbuf_len(data) < 1u) {
+ 		data = mbuf_next(data);
+ 	}
+-	if (data == NULL || protocol == NULL || pdp == NULL) {
++	if (data == NULL || protocol == NULL) {
+ 		return ENOENT;
+ 	}
+ 	uint8_t b0 = *(const uint8_t *)mbuf_data(data);
+ 	uint8_t ver = (uint8_t)(b0 >> 4);
+-	if (ver == 4u && __atomic_load_n(&pdp->v4_up, __ATOMIC_ACQUIRE)) {
++	if (ver == 4u) {
+ 		*protocol = PF_INET;
+ 		return 0;
+ 	}
+-	if (ver == 6u && __atomic_load_n(&pdp->v6_up, __ATOMIC_ACQUIRE)) {
++	if (ver == 6u) {
+ 		*protocol = PF_INET6;
+ 		return 0;
+ 	}
+@@ -4236,22 +4257,73 @@
+ 	return 0;
+ }
+ 
++static void
++ipa_pdp_start(ifnet_t ifp)
++{
++	mbuf_t head = NULL, tail = NULL, pkt = NULL;
++	uint32_t cnt = 0u;
++
++	while (ifnet_dequeue(ifp, &pkt) == 0 && pkt != NULL) {
++		mbuf_setnextpkt(pkt, NULL);
++		if (head == NULL) {
++			head = tail = pkt;
++		} else {
++			mbuf_setnextpkt(tail, pkt);
++			tail = pkt;
++		}
++		if (++cnt >= IPA_UL_BATCH_MAX_PKTS) {
++			(void)ipa_pdp_output(ifp, head);
++			head = tail = NULL;
++			cnt = 0u;
++		}
++	}
++	if (head != NULL) {
++		(void)ipa_pdp_output(ifp, head);
++	}
++}
++
+ static errno_t
+ ipa_pdp_ioctl(ifnet_t ifp, u_long command, void *data)
+ {
+ 	struct ipa_pdp_ctx *pdp = ipa_pdp_from_ifp(ifp);
+ 	struct ifreq *ifr = (struct ifreq *)data;
++	struct ifmediareq *ifmr = (struct ifmediareq *)data;
++	const int media[] = { IFM_ETHER | IFM_AUTO };
+ 
+ 	if (pdp == NULL) {
+ 		return ENXIO;
+ 	}
+ 	switch (command) {
+-	case SIOCSIFADDR:
+-		ifnet_set_flags(ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++	case SIOCSIFADDR: {
++		bool ready = __atomic_load_n(&pdp->v4_up, __ATOMIC_ACQUIRE) ||
++		    __atomic_load_n(&pdp->v6_up, __ATOMIC_ACQUIRE);
++		ifnet_set_flags(ifp, IFF_UP | (ready ? IFF_RUNNING : 0), IFF_UP | IFF_RUNNING);
+ 		return 0;
+-	case SIOCSIFFLAGS:
+-		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
++	}
++	case SIOCSIFFLAGS: {
++		bool ready = __atomic_load_n(&pdp->v4_up, __ATOMIC_ACQUIRE) ||
++		    __atomic_load_n(&pdp->v6_up, __ATOMIC_ACQUIRE);
++		ifnet_set_flags(ifp, ((ifnet_flags(ifp) & IFF_UP) && ready) ? IFF_RUNNING : 0, IFF_RUNNING);
+ 		return 0;
++	}
++	case SIOCGIFMEDIA32:
++	case SIOCGIFMEDIA64: {
++		user_addr_t list = (command == SIOCGIFMEDIA64)
++		    ? ((struct ifmediareq64 *)ifmr)->ifmu_ulist
++		    : CAST_USER_ADDR_T(((struct ifmediareq32 *)ifmr)->ifmu_ulist);
++		bool ready = __atomic_load_n(&pdp->v4_up, __ATOMIC_ACQUIRE) ||
++		    __atomic_load_n(&pdp->v6_up, __ATOMIC_ACQUIRE);
++		errno_t error = 0;
++
++		ifmr->ifm_active = ifmr->ifm_current = media[0];
++		ifmr->ifm_mask = 0;
++		ifmr->ifm_status = IFM_AVALID | (ready ? IFM_ACTIVE : 0);
++		if (list != USER_ADDR_NULL && ifmr->ifm_count > 0) {
++			error = copyout(media, list, sizeof(media));
++		}
++		ifmr->ifm_count = 1;
++		return error;
++	}
+ 	case SIOCGIFDEVMTU:
+ 		if (ifr == NULL) {
+ 			return EINVAL;
+@@ -4308,8 +4380,11 @@
+ 		    ipa_pdp_attach_proto, NULL);
+ 		if ((r4 == 0 || r4 == EEXIST) && (r6 == 0 || r6 == EEXIST)) {
+ 			g_ipa.ifnet_plumbers_ok = true;
++		} else {
++			redwood_tl("ipa-v55: plumber register warn (v4=%d v6=%d)\n", r4, r6);
+ 		}
+ 	}
++	uint32_t attached_cnt = 0u;
+ 	for (uint32_t i = 0; i < HAKIOS_IPA_PDP_MAX; i++) {
+ 		char uid[16];
+ 		snprintf(uid, sizeof(uid), "hakios-pdp%u", i);
+@@ -4317,14 +4392,17 @@
+ 		bzero(&init, sizeof(init));
+ 		init.ver = IFNET_INIT_CURRENT_VERSION;
+ 		init.len = sizeof(init);
+-		init.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
++		init.flags = 0;
+ 		init.uniqueid = uid;
+ 		init.uniqueid_len = (uint32_t)strlen(uid);
+ 		init.name = "pdp_ip";
+ 		init.unit = i;
+ 		init.family = IFNET_FAMILY_CELLULAR;
++		init.subfamily = IFNET_SUBFAMILY_ANY;
+ 		init.type = IFT_CELLULAR;
+-		init.output = ipa_pdp_output;
++		init.start = ipa_pdp_start;
++		init.output_sched_model = IFNET_SCHED_MODEL_NORMAL;
++		init.sndq_maxlen = 256;
+ 		init.demux = ipa_pdp_demux;
+ 		init.add_proto = ipa_pdp_add_proto;
+ 		init.del_proto = ipa_pdp_del_proto;
+@@ -4332,24 +4410,30 @@
+ 		init.ioctl = ipa_pdp_ioctl;
+ 
+ 		ifnet_t ifp = NULL;
+-		if (ifnet_allocate_extended(&init, &ifp) != 0 || ifp == NULL) {
++		errno_t aerr = ifnet_allocate_extended(&init, &ifp);
++		if (aerr != 0 || ifp == NULL) {
++			redwood_tl("ipa-v55: pdp_ip%u alloc failed (err=%d)\n", i, aerr);
+ 			continue;
+ 		}
+ 		ifnet_set_capabilities_enabled(ifp, 0, -1);
+ 		ifnet_set_addrlen(ifp, 0);
+ 		ifnet_set_hdrlen(ifp, 0);
+ 		ifnet_set_mtu(ifp, g_ipa.pdp[i].mtu);
+-		ifnet_set_baudrate(ifp, 1000u * 1000u * 1000u);
+-		ifnet_set_flags(ifp, IFF_POINTOPOINT | IFF_MULTICAST | IFF_NOARP, 0xFFFFu);
++		ifnet_set_baudrate(ifp, 1000ULL * 1000ULL * 1000ULL);
++		ifnet_set_flags(ifp, IFF_POINTOPOINT | IFF_MULTICAST | IFF_SIMPLEX, 0xFFFFu);
+ 		ifnet_set_offload(ifp, 0);
+-		if (ifnet_attach(ifp, NULL) != 0) {
++		errno_t terr = ifnet_attach(ifp, NULL);
++		if (terr != 0) {
++			redwood_tl("ipa-v55: pdp_ip%u attach failed (err=%d)\n", i, terr);
+ 			ifnet_release(ifp);
+ 			continue;
+ 		}
+ 		bpfattach(ifp, DLT_RAW, 0);
+ 		g_ipa.pdp[i].ifp = ifp;
++		attached_cnt++;
++		redwood_tl("ipa-v55: pdp_ip%u attached (mux=%u mtu=%u)\n", i, g_ipa.pdp[i].mux_id, g_ipa.pdp[i].mtu);
+ 	}
+-	g_ipa.ifnet_attached = true;
++	g_ipa.ifnet_attached = (attached_cnt > 0u);
+ }
+ 
+ #endif /* !HAKIOS_IPA_HOST_TEST */
+@@ -4723,6 +4807,7 @@
+ 		}
+ 	}
+ 	mbuf_pkthdr_setrcvif(m, ifp);
++	mbuf_pkthdr_setheader(m, mbuf_data(m));
+ 	mbuf_setnextpkt(m, NULL);
+ 	if (batch->tail[idx] != NULL) {
+ 		mbuf_setnextpkt(batch->tail[idx], m);
+@@ -6910,6 +6995,8 @@
+ 		eff_mtu = IPA_IPV6_MIN_MTU;
+ 	}
+ 	bool any_up = pdp->v4_up || v6_active;
++	bool link_changed = (pdp->link_up != any_up);
++	pdp->link_up = any_up;
+ 	if (mux_id == 2u && !any_up) {
+ 		__atomic_store_n(&g_ipa.pdp1_rx_last_ms, 0ULL, __ATOMIC_RELAXED);
+ 		__atomic_store_n(&g_ipa.pdp1_rtp_last_ms, 0ULL, __ATOMIC_RELAXED);
+@@ -6923,10 +7010,18 @@
+ 		if (eff_mtu != 0u) {
+ 			(void)ifnet_set_mtu(pdp->ifp, eff_mtu);
+ 		}
+-		ifnet_set_flags(pdp->ifp, any_up ? (IFF_UP | IFF_RUNNING) : 0, IFF_UP | IFF_RUNNING);
++		if (any_up) {
++			ifnet_set_flags(pdp->ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++		} else {
++			ifnet_set_flags(pdp->ifp, 0, IFF_RUNNING);
++		}
++		if (link_changed) {
++			ipa_pdp_link_event(pdp->ifp, any_up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
++		}
+ 	}
+ #else
+ 	(void)eff_mtu;
++	(void)link_changed;
+ 	(void)any_up;
+ #endif
+ 	return 0;
+--- /tmp/wip28-pre/bsd/dev/hakios_modem_qteels.inc	2026-12-24 12:41:17
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/bsd/dev/hakios_modem_qteels.inc	2026-12-24 14:04:02
+@@ -31,7 +31,7 @@
+ 
+ #define QMI_SVC_QTEELS                  0x0423U /* 1059 */
+ #define QMI_QTEELS_INST_WORD            0x00000001U /* version=1, instance=0 */
+-#define QRTR_LOCAL_PORT_QTEELS          0x4017U
++#define QRTR_LOCAL_PORT_QTEELS          0x401CU
+ #define QMI_QTEELS_REQ_MSG_0            0x0020U
+ #define QMI_QTEELS_REQ_MSG_1            0x0021U
+ #define QMI_QTEELS_IND_MSG              0x0020U
+--- /tmp/wip28-pre/bsd/dev/hakios_nx789j_modem.c	2026-12-24 12:40:54
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/bsd/dev/hakios_nx789j_modem.c	2026-12-24 14:04:57
+@@ -11323,6 +11323,18 @@
+ 	bool                     uim_ready_nas_refreshed;
+ 	uint64_t                 nas_last_poll_ms;
+ 	uint64_t                 stage_base;
++	struct {
++		uint32_t local_node;
++		uint32_t dst_port;
++		uint32_t src_node;
++		uint32_t src_port;
++	} resume_tx_q[32];
++	uint32_t                 resume_tx_head;
++	uint32_t                 resume_tx_tail;
++	uint32_t                 resume_tx_deferred;
++	uint32_t                 resume_tx_flushed;
++	uint32_t                 resume_tx_overflow;
++	uint64_t                 last_diag_ms;
+ 	vm_offset_t              rmtfs_va;
+ 	uint32_t                 rmtfs_sz;
+ 	uint16_t                 dms_poll_txn;
+@@ -11820,7 +11832,7 @@
+ 			ipa_ok = 1U;
+ 		}
+ 	}
+-	/* When bb_qtee!=0 (default in M1 mode), advertise qteels_v01 (svc=1059, v1 inst=0) @ 0x4017 */
++	/* When bb_qtee!=0 (default in M1 mode), advertise qteels_v01 (svc=1059, v1 inst=0) @ 0x401C */
+ 	if (mpss_qteels_enabled()) {
+ 		struct mpss_qrtr_ctrl ns = {
+ 			.cmd = QRTR_PKT_NEW_SERVER,
+@@ -13820,6 +13832,28 @@
+ 	say("D96i path round=%u sent=%x missed=%x hw=%d ipa=%d dpm=%d bridge=%d tx=%u rx=%u\n",
+ 	    d->round, d->pending, old, (int)ctx->ipa_hw_started, (int)mpss_m4_ipa_is_data_ready(ctx),
+ 	    (int)ctx->dpm_opened, (int)ctx->bb_ready_gate.published, d->tx, d->rx);
++}
++
++static void
++mpss_m1_flush_resume_tx(struct mpss_m1_ctx *ctx)
++{
++	if (ctx == NULL || !ctx->gl.open || ctx->gl.broken) {
++		return;
++	}
++	while (ctx->resume_tx_head != ctx->resume_tx_tail) {
++		uint32_t idx = ctx->resume_tx_head & 31U;
++		uint32_t local_node = ctx->resume_tx_q[idx].local_node;
++		uint32_t dst_port = ctx->resume_tx_q[idx].dst_port;
++		uint32_t src_node = ctx->resume_tx_q[idx].src_node;
++		uint32_t src_port = ctx->resume_tx_q[idx].src_port;
++		struct mpss_qrtr_ctrl res = { .cmd = QRTR_PKT_RESUME_TX, .w = { local_node, dst_port, 0U, 0U } };
++		if (qrtr_send_try(ctx, QRTR_PKT_RESUME_TX, dst_port, src_node, src_port,
++		    &res, (uint32_t)sizeof(res)) != 0) {
++			break;
++		}
++		ctx->resume_tx_head++;
++		ctx->resume_tx_flushed++;
++	}
+ }
+ 
+ static void
+@@ -13842,8 +13876,20 @@
+ 	if (h.confirm != 0U) {
+ 		uint32_t local_node = (h.dst_node == QRTR_NODE_BCAST) ? QRTR_NODE_APPS : h.dst_node;
+ 		struct mpss_qrtr_ctrl res = { .cmd = QRTR_PKT_RESUME_TX, .w = { local_node, h.dst_port, 0U, 0U } };
+-		(void)qrtr_send_try(ctx, QRTR_PKT_RESUME_TX, h.dst_port, h.src_node, h.src_port,
+-		    &res, (uint32_t)sizeof(res));
++		if (qrtr_send_try(ctx, QRTR_PKT_RESUME_TX, h.dst_port, h.src_node, h.src_port,
++		    &res, (uint32_t)sizeof(res)) != 0) {
++			if ((ctx->resume_tx_tail - ctx->resume_tx_head) < 32U) {
++				uint32_t idx = ctx->resume_tx_tail & 31U;
++				ctx->resume_tx_q[idx].local_node = local_node;
++				ctx->resume_tx_q[idx].dst_port = h.dst_port;
++				ctx->resume_tx_q[idx].src_node = h.src_node;
++				ctx->resume_tx_q[idx].src_port = h.src_port;
++				ctx->resume_tx_tail++;
++				ctx->resume_tx_deferred++;
++			} else {
++				ctx->resume_tx_overflow++;
++			}
++		}
+ 	}
+ 
+ 	const uint8_t *body = data + sizeof(h);
+@@ -15219,6 +15265,15 @@
+ 					}
+ 				}
+ 
++				/* Priority-flush deferred QRTR RESUME_TX replies before regular traffic so MPSS NAS/WDS never stalls */
++				if (ctx->resume_tx_head != ctx->resume_tx_tail) {
++					uint32_t pre_fl = ctx->resume_tx_flushed;
++					mpss_m1_flush_resume_tx(ctx);
++					if (ctx->resume_tx_flushed != pre_fl) {
++						did_work = true;
++					}
++				}
++
+ 				/* M3 virtual baseband bridge TX drain + UIM 0x006e -> safe M2 0x0038 hook */
+ 				if (ctx->bb_bridge_active && glp->open && !glp->broken) {
+ 					ctx->bb_tx_activity = false;
+@@ -15534,7 +15589,34 @@
+ 					    ctx->rmtfs.rd_ops, ctx->rmtfs.wr_ops,
+ 					    ctx->servreg.pd_state, ctx->servreg.ack_cnt);
+ 				}
++				{
++					uint64_t up_s = (now - t_m1_start) / 1000ULL;
++					uint64_t diag_intv = (up_s < 300ULL) ? 30000ULL : 60000ULL;
++					if (ctx->last_diag_ms == 0ULL) {
++						ctx->last_diag_ms = now;
++					} else if (now - ctx->last_diag_ms >= diag_intv) {
++						extern size_t hakios_bb_qmux_format_radio_stats(char *buf, size_t cap);
++						extern size_t hakios_ipa_format_stats(char *buf, size_t cap);
++						char dbuf[512];
++						size_t dlen;
+ 
++						ctx->last_diag_ms = now;
++						dlen = hakios_bb_qmux_format_radio_stats(dbuf, sizeof(dbuf));
++						while (dlen > 0U && (dbuf[dlen - 1U] == '\n' || dbuf[dlen - 1U] == '\r')) {
++							dbuf[--dlen] = '\0';
++						}
++						say("mpss-diag: +%llus resume_tx(def=%u flush=%u ovf=%u) radio: %s\n",
++						    (unsigned long long)up_s, ctx->resume_tx_deferred,
++						    ctx->resume_tx_flushed, ctx->resume_tx_overflow, dbuf);
++						dlen = hakios_ipa_format_stats(dbuf, sizeof(dbuf));
++						while (dlen > 0U && (dbuf[dlen - 1U] == '\n' || dbuf[dlen - 1U] == '\r')) {
++							dbuf[--dlen] = '\0';
++						}
++						say("mpss-diag: +%llus ipa: %s\n",
++						    (unsigned long long)up_s, dbuf);
++					}
++				}
++
+ 				bool allow_dark = (!ctx->bb_bridge_active || ctx->bb_ready_gate.published) &&
+ 				    (!ctx->ipa_hw_started || ctx->dpm_opened) &&
+ 				    (ctx->smoke.state == MPSS_SMOKE_IDLE);
+--- /tmp/wip28-pre/osfmk/arm64/loader_return.c	2026-12-22 18:24:04
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/osfmk/arm64/loader_return.c	2026-12-24 14:04:02
+@@ -53,6 +53,7 @@
+ extern void redwood_wifi_quiesce(void);
+ extern void redwood_adsp_stop(void);
+ extern void redwood_adsp_quiesce(void);
++extern void hakios_nx789j_modem_quiesce(void);
+ extern void redwood_ddr_quiesce(void);
+ extern void redwood_haptic_quiesce(void);
+ extern void redwood_torch_quiesce(void);
+@@ -525,6 +526,7 @@
+ 	hakios_dada_gpu_quiesce();     /* (dada's) */
+ 	redwood_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
+ 	redwood_adsp_quiesce();         /* nor the audio DSP */
++	hakios_nx789j_modem_quiesce();  /* nor MPSS/DTB/IPA PAS (prevents warm-latch across reboot) */
+ 	redwood_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
+ 	redwood_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
+ 	redwood_torch_quiesce();        /* the flashlight off, if it was lit */
+--- /tmp/wip28-pre/osfmk/arm64/psci_smp.c	2026-12-22 18:13:50
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/osfmk/arm64/psci_smp.c	2026-12-24 14:04:02
+@@ -1799,9 +1799,11 @@
+ psci_smp_system_off(void)
+ {
+ 	extern void loader_log_line(const char *line);
++	extern void hakios_nx789j_modem_quiesce(void);
+ 	char line[128];
+ 	int64_t feat, rc;
+ 
++	hakios_nx789j_modem_quiesce();
+ 	feat = psci_call(PSCI_FEATURES, PSCI_SYSTEM_OFF, 0, 0);
+ 	snprintf(line, sizeof(line), "hakios: psci_smp_system_off: PSCI_SYSTEM_OFF feat=%lld (%s), invoking...\n",
+ 	    (long long)feat, feat >= 0 ? "supported" : psci_error(feat));
+--- /tmp/wip28-pre/osfmk/minicrypto/mc_provider.c	2026-12-24 16:18:09
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/osfmk/minicrypto/mc_provider.c	2026-12-24 16:18:35
+@@ -11,10 +11,11 @@
+  *   - the small non-cryptographic generator the VM layer asks for
+  *
+  *   - AES in ECB, CBC and CTR modes (mc_aes.c; the TCP stack needs it at boot)
++ *   - DES and Triple DES (TDEA EDE) in ECB and CBC modes, plus weak-key /
++ *     odd-parity helpers (mc_des.inc; IPsec / IMS-AKA ESP 3DES-CBC)
+  *
+- * NOT provided (function pointers left NULL; using them will fault): AES-XTS,
+- * AES-GCM, DES/3DES, ChaCha20-Poly1305, RSA. Encrypted volumes, IPsec and
+- * signature checks need those; the boot path to a ramdisk shell does not.
++ * NOT provided (function pointers left NULL; callers must guard against NULL):
++ * AES-XTS, AES-GCM, ChaCha20-Poly1305, RSA.
+  */
+ #include <mach/mach_types.h>
+ #include <kern/debug.h>
+@@ -24,6 +25,7 @@
+ #include <libkern/crypto/register_crypto.h>
+ #include <libkern/crypto/rand.h>
+ #include <corecrypto/cc_priv.h>
++#include <corecrypto/ccdes.h>
+ #include <corecrypto/ccdigest.h>
+ #include <corecrypto/ccdrbg.h>
+ #include <corecrypto/cchmac.h>
+@@ -34,6 +36,7 @@
+ #include <string.h>
+ 
+ #include "minicrypto.h"
++#include "mc_des.inc"
+ 
+ #ifndef MIN
+ #define MIN(a, b) ((a) < (b) ? (a) : (b))
+@@ -421,6 +424,17 @@
+ 	.ccaes_cbc_decrypt = &mc_aes_cbc_decrypt,
+ 	.ccaes_ctr_crypt = &mc_aes_ctr_crypt,
+ 
++	.ccdes_ecb_encrypt = &mc_des_ecb_encrypt,
++	.ccdes_ecb_decrypt = &mc_des_ecb_decrypt,
++	.ccdes_cbc_encrypt = &mc_des_cbc_encrypt,
++	.ccdes_cbc_decrypt = &mc_des_cbc_decrypt,
++	.cctdes_ecb_encrypt = &mc_des3_ecb_encrypt,
++	.cctdes_ecb_decrypt = &mc_des3_ecb_decrypt,
++	.cctdes_cbc_encrypt = &mc_des3_cbc_encrypt,
++	.cctdes_cbc_decrypt = &mc_des3_cbc_decrypt,
++	.ccdes_key_is_weak_fn = mc_des_key_is_weak,
++	.ccdes_key_set_odd_parity_fn = mc_des_key_set_odd_parity,
++
+ 	.ccrng_fn = mc_ccrng,
+ 
+ 	.random_generate_fn = mc_random_generate,
+@@ -455,6 +469,9 @@
+ 	if (failed == NULL) {
+ 		failed = mc_aes_selftest();
+ 	}
++	if (failed == NULL) {
++		failed = mc_des_selftest();
++	}
+ 	if (failed != NULL) {
+ 		panic("minicrypto: %s self-test failed", failed);
+ 	}
+@@ -465,6 +482,6 @@
+ 	}
+ 	/* The PRNG context is ours; the kernel only hands the pointer back to us. */
+ 	register_and_init_prng((struct cckprng_ctx *)(void *)&mc_prng, &mc_prng_funcs);
+-	printf("minicrypto: registered (md5, sha1, sha2, hmac, aes-ecb/cbc/ctr, hmac-drbg prng); no xts/gcm, no RSA\n");
++	printf("minicrypto: registered (md5, sha1, sha2, hmac, aes-ecb/cbc/ctr, des/3des-ecb/cbc, hmac-drbg prng); no xts/gcm, no RSA\n");
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, minicrypto_init);
+--- /tmp/wip28-pre/iokit/Kernel/HakiosBaseband.cpp	2026-12-24 16:18:57
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/iokit/Kernel/HakiosBaseband.cpp	2026-12-24 16:18:57
+@@ -3660,6 +3660,11 @@
+ 	uint32_t nhost = 0U;
+ 
+ 	if (r.action == HAKIOS_BB_ACT_TO_HOST) {
++		if (r.service == HAKIOS_BB_SVC_WDS && r.host_count == 2U && r.host_len[1] > 0U) {
++			IOLog("mpss-wds: 0x22 fail ind sent cid=%u mux=%u ip=%u frame=%uB\n",
++			    (unsigned)r.cid, (unsigned)r.evt_ms_a, (unsigned)r.evt_ms_b,
++			    (unsigned)r.host_len[1]);
++		}
+ 		for (uint32_t i = 0U; i < r.host_count && i < 2U; i++) {
+ 			if (r.host_len[i] > 0U && r.host_len[i] <= HAKIOS_BB_FRAME_MAX &&
+ 			    r.host_ch[i] < HAKIOS_BB_QMUX_CHANNELS) {

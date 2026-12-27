@@ -1,0 +1,178 @@
+# wip35f-voicememo: bypass AudioRemix/SoundAnalysis session in cameracaptured (fix VoiceMemos SIGTRAP after mic fix)
+# Symptom (wip35e on-device log, wip35e-after-test.log L7036/L7317, identical 100%):
+#   cameracaptured SIGTRAP (signal 5) ~0.2 s after VoiceMemos starts recording; VoiceMemos stops, no audio, no save.
+# Root cause (CMC Capture 23G90 disassembly, unslid CMCapture __TEXT base 0x1ae946000):
+#   -[AudioRemixSessionManager startNewSessionBlocking] (0x1aeaf5190) -> [SNMovieRemixRequest runRequest:completionHandler:]
+#   completes synchronously -> completion block (0x1aeaf53b4) sends -_handleSessionCreated: (0x1aeaf5604), which does
+#   dispatch_sync(manager->_workQueue) -> block 0x1aeaf5738 allocates AudioRemixSubscriber (0x1aeaf57e8) and sends
+#   -activate (0x1aeaf4d1c) -> dispatch_sync(subscriber->_workQueue) { [session subscribeWithFinalResultHandler:completionHandler:] }
+#   -> Combine/SNMovieRemixSubscription invokes the completion callback synchronously on that same subscriber queue
+#   -> -[AudioRemixSubscriber handleReceiveCompletion:] (0x1aeaf49a8) asserts _FigIsNotCurrentDispatchQueue(_workQueue)
+#   (BWAudioRemixAnalysisMetadataNode.m:510; 0x1aeaf49f4 / 0x1aeaf4ac0) and then calls dispatch_sync(_workQueue)
+#   at 0x1aeaf4a5c anyway -> libdispatch reentrant trap (SIGTRAP).
+# Fix (only libredwood_torch.dylib; wip35e logic fully preserved):
+#   * hook -[AudioRemixSessionManager startNewSessionBlocking] -> log once, return 0 (noErr). No SoundAnalysis session is
+#     created, so -[AudioRemixSessionManager sessionReady] (0x1aeaf5000: self->_session != nil) stays NO:
+#       - renderSampleBuffer:forInput: (0x1aeaf5e24) forwards every audio buffer downstream via
+#         -[BWNodeOutput emitSampleBuffer:] (skip path 0x1aeaf5ff4; normal helper 0x1aed32d3c after start marker);
+#         submitAudioBuffer: (0x1aeaf5fec) is gated twice by sessionReady (0x1aeaf5f10, 0x1aeaf6048) and never runs.
+#       - didReachEndOfDataForConfigurationID:input: (0x1aeaf5d9c): abortSessionIfNeeded (0x1aeaf557c) returns at once
+#         while _session == nil (no semaphore wait); setFormatSampleRate:andChannelCount: only stores ivars;
+#         markEndOfLiveOutputForConfigurationID: sent to output and metadataOutput.
+#       - AudioRemixSubscriber is only allocated inside _handleSessionCreated:'s block, which only startNewSessionBlocking
+#         reaches; with no subscriber handleReceiveCompletion: is unreachable and deliberately not hooked.
+#   * hook -[AudioRemixSessionManager finishAndGetResultsBlockingWithStartingPTS:andEndingPTS:] -> log once, return 0
+#     (the original falls into its nil-subscriber FigSignalErrorAt branch; its only caller ignores the return value).
+# Kernel: UNCHANGED (reused wip35c mach.development.bcm2837 19,740,928 B sha256 15b9e842…)
+# Cmdline: UNCHANGED (656 B sha256 00cfbc40…)
+# Ramdisk: wip35e-ramdisk.apfs (d99f0e2f…) -> wip35f-ramdisk.apfs (c9a7a9c2…), 73,199,616 B (17,871 blocks, 256 free)
+# Only 1 file changed (other 941 entries byte-identical; manifest 942 lines unchanged):
+#   lib/libredwood_torch.dylib   (rebuilt arm64e ad-hoc dylib, 88,656 -> 89,104 B, sha256 d68c51729ee1aa999d1873f179efca5d71bb750ae629149d261a5aecafa0ec4b)
+# Changes in redwood_torch_dylib.c:
+#   * ar_start_new_session_blocking / ar_finish_and_get_results (+ try_hook_audioremix, called from init and on_image_added)
+#   * everything else identical to wip35e (FigFlashlight 3 ranges, mic_vendor + 2 exact RA 0x244ac8/0x46ae2c, say() dedupe)
+#
+--- a/libredwood_torch_dylib.c (wip35e, source of dylib sha256 0c08cf74…)
++++ b/libredwood_torch_dylib.c (wip35f, built to libredwood_torch.dylib sha256 d68c5172…)
+@@ -1,7 +1,8 @@
+ /*
+  * libredwood_torch.dylib: iOS 26 FigFlashlight -> /dev/redwood-torch bridge,
+- * plus a minimal mic-publishing vendor so FigCaptureSourceBackingsProvider can
+- * publish the built-in Microphone source (V53/AVCaptureSession.plist 'soun').
++ * a minimal mic-publishing vendor so FigCaptureSourceBackingsProvider can
++ * publish the built-in Microphone source (V53/AVCaptureSession.plist 'soun'),
++ * and an AudioRemix (SoundAnalysis / ANE) bypass for cameracaptured.
+  * Injected into cameracaptured and mediaserverd; inert if /dev/redwood-torch is absent.
+  */
+ #include <CoreFoundation/CoreFoundation.h>
+@@ -465,11 +466,108 @@
+ 
+ static int
+ fl_active_client_priority(__unused id self, __unused SEL _cmd)
++{
++	return 0;
++}
++
++/*
++ * AudioRemix (Cinematic Audio / SoundAnalysis on the ANE) bypass for cameracaptured.
++ *
++ * With the microphone now publishing (wip35e) the first audio buffers reach
++ * BWAudioRemixAnalysisMetadataNode, which creates a SoundAnalysis remix session.
++ * On iOS 26 (CMC Capture 23G90) that session-creation path is a deterministic
++ * reentrant-queue crash:
++ *   -[AudioRemixSessionManager startNewSessionBlocking]   (CMCapture __TEXT base 0x1ae946000:
++ *                                                        unslid 0x1aeaf5190 = CMCapture+0x1af190)
++ *     -> [SNMovieRemixRequest runRequest:completionHandler:] completes synchronously
++ *     -> -[AudioRemixSessionManager _handleSessionCreated:] (0x1aeaf5604)
++ *        -> dispatch_sync(manager->_workQueue)  block 0x1aeaf5738
++ *           creates AudioRemixSubscriber and sends -activate (0x1aeaf4d1c)
++ *           -> dispatch_sync(subscriber->_workQueue) { [session subscribeWithFinalResultHandler:completionHandler:] }
++ *           -> Combine/SNMovieRemixSubscription fires the completion synchronously on
++ *              that same _workQueue -> -[AudioRemixSubscriber handleReceiveCompletion:]
++ *              (0x1aeaf49a8) asserts _FigIsNotCurrentDispatchQueue(_workQueue)
++ *              (BWAudioRemixAnalysisMetadataNode.m:510, 0x1aeaf49f4 / 0x1aeaf4ac0)
++ *              and then calls dispatch_sync(_workQueue) at 0x1aeaf4a5c anyway
++ *              -> libdispatch reentrant trap (SIGTRAP, signal 5).
++ *
++ * The node only submits audio to SoundAnalysis when
++ * -[AudioRemixSessionManager sessionReady] (0x1aeaf5000, returns self->_session != nil)
++ * is YES, and the session is created only by startNewSessionBlocking.  Returning
++ * noErr (0) from startNewSessionBlocking without creating a session therefore:
++ *   * renderSampleBuffer:forInput: (0x1aeaf5e24): every audio buffer is forwarded
++ *     downstream via -[BWNodeOutput emitSampleBuffer:] (0x1aeaf5ff4 skip path, and
++ *     the 0x1aed32d3c helper used after the start marker); submitAudioBuffer: is
++ *     gated twice by sessionReady (0x1aeaf5f10, 0x1aeaf6048) and never runs.
++ *   * didReachEndOfDataForConfigurationID:input: (0x1aeaf5d9c): abortSessionIfNeeded
++ *     (0x1aeaf557c) returns immediately while _session == nil (no semaphore wait);
++ *     setFormatSampleRate:andChannelCount: only stores ivars.
++ *   * finishAndGetResultsBlockingWithStartingPTS:andEndingPTS: (0x1aeaf50c4) would
++ *     take its "no subscriber" error branch (FigSignalErrorAt, 668); its only
++ *     caller ignores the return value, so stubbing it to 0 avoids the spurious
++ *     error log with no side effect.
++ * AudioRemixSubscriber is allocated in exactly one place (0x1aeaf57e8, inside
++ * _handleSessionCreated:'s block, which is reached only from startNewSessionBlocking's
++ * completion block at 0x1aeaf53b4).  With no session there is no subscriber, so
++ * handleReceiveCompletion: is unreachable and is deliberately left untouched.
++ * All three startNewSessionBlocking call sites (0x1aeaf613c, 0x1aed32448,
++ * 0x1aed32cc8) treat 0 as success.
++ */
++static unsigned ar_start_logs, ar_finish_logs;
++static IMP orig_ar_start_session;
++static IMP orig_ar_finish_results;
++
++/* -[AudioRemixSessionManager startNewSessionBlocking] -> int (OSStatus) */
++static int
++ar_start_new_session_blocking(__unused id self, __unused SEL _cmd)
+ {
++	if (ar_start_logs < 8) {
++		ar_start_logs++;
++		say("redwood-torch: AudioRemixSessionManager startNewSessionBlocking -> 0 (bypassed; no ANE)\n");
++	}
+ 	return 0;
+ }
+ 
++/* -[AudioRemixSessionManager finishAndGetResultsBlockingWithStartingPTS:andEndingPTS:] -> int
++ * (two const CMTime * arguments; unused). */
++static int
++ar_finish_and_get_results(__unused id self, __unused SEL _cmd,
++    __unused const void *starting_pts, __unused const void *ending_pts)
++{
++	if (ar_finish_logs < 8) {
++		ar_finish_logs++;
++		say("redwood-torch: AudioRemixSessionManager finishAndGetResultsBlockingWithStartingPTS:andEndingPTS: -> 0 (no session)\n");
++	}
++	return 0;
++}
++
+ static void
++try_hook_audioremix(void)
++{
++	static bool hooked_start = false, hooked_finish = false;
++	Class cls = objc_getClass("AudioRemixSessionManager");
++	if (!cls) return;
++
++	if (!hooked_start) {
++		Method m = class_getInstanceMethod(cls, sel_registerName("startNewSessionBlocking"));
++		if (m) {
++			orig_ar_start_session = method_setImplementation(m, (IMP)ar_start_new_session_blocking);
++			hooked_start = true;
++			say("redwood-torch: hooked -[AudioRemixSessionManager startNewSessionBlocking]\n");
++		}
++	}
++	if (!hooked_finish) {
++		Method m = class_getInstanceMethod(cls,
++		    sel_registerName("finishAndGetResultsBlockingWithStartingPTS:andEndingPTS:"));
++		if (m) {
++			orig_ar_finish_results = method_setImplementation(m, (IMP)ar_finish_and_get_results);
++			hooked_finish = true;
++			say("redwood-torch: hooked -[AudioRemixSessionManager finishAndGetResultsBlockingWithStartingPTS:andEndingPTS:]\n");
++		}
++	}
++}
++
++static void
+ attach_safe_resolver(Class cls)
+ {
+ 	Class meta = object_getClass((id)cls);
+@@ -579,6 +677,7 @@
+ on_image_added(__unused const struct mach_header *mh, __unused intptr_t vmaddr_slide)
+ {
+ 	try_hook_vendor();
++	try_hook_audioremix();
+ }
+ 
+ __attribute__((constructor))
+@@ -607,5 +706,6 @@
+ 	setup_classes();
+ 	(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
+ 	try_hook_vendor();
++	try_hook_audioremix();
+ 	_dyld_register_func_for_add_image(on_image_added);
+ }
+
+# Build: xcrun --sdk <HOME>/ios26-dada-work/iPhoneOS-SDKs/iPhoneOS26.0.sdk clang -arch arm64e -miphoneos-version-min=16.0 -dynamiclib -O2 -Wall -Wextra -install_name /redwood/lib/libredwood_torch.dylib -framework CoreFoundation
+#        codesign --force --sign - --timestamp=none
+# Dylib: 89,104 B, arm64e, ad-hoc, LC_UUID A3E652E0-9165-3B4D-B259-59AF37E6B269, sha256 d68c51729ee1aa999d1873f179efca5d71bb750ae629149d261a5aecafa0ec4b
+# Ramdisk: /tmp/wip35f-ramdisk.apfs 73,199,616 B sha256 c9a7a9c2dbf10dff56e69311ccc10a34eea75e73f9056c44d39e66e6b875f323
+#          mkapfs.py -z --plain fw --slack 256 redwood=/tmp/wip35f-ramdisk-root,manifest=/tmp/wip35f-ramdisk.manifest
+# Payload: scratch/wip26-work/wip35f-voicememo.bin 92,941,304 B sha256 5da6003def703610f733d6ca9ecf38fd36598f25c1a9815d22d3f42a2dfe3a41

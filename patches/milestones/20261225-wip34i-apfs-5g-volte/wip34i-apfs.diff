@@ -1,0 +1,143 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -4060,13 +4060,15 @@
+ {
+ 	int error = 0;
+ 	struct persona *persona = NULL;
+-	kauth_cred_t mycred = kauth_cred_get();
+ 
+ 	/*
+ 	 * redwood: do not require PERSONA_MGMT_ENTITLEMENT -- nothing is signed here and AMFI is a
+ 	 * stub, so no task carries it, yet ordinary programs (and package managers like Sileo, which
+ 	 * becomes root by spawning into persona 99) depend on persona spawns.  The uid/gid-0 check
+-	 * below still keeps a non-root caller from gaining root this way.
++	 * against the caller's privilege is gone as well: a non-root caller (e.g. TrollStore running
++	 * as uid 501) legitimately asks for persona 99 with uid 0, and refusing it made posix_spawn
++	 * fail with EPERM (error 1) at stage 0.  The persona itself has no privileges here anyway;
++	 * see spawn_persona_adopt() below for how its credential is applied.
+ 	 */
+ 	if (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS) {
+ 		if (px_persona->pspi_ngroups > NGROUPS_MAX) {
+@@ -4077,12 +4079,6 @@
+ 	persona = persona_lookup(px_persona->pspi_id);
+ 	/* redwood: no personas exist in this port; a missing one is not an error (see spawn_persona_adopt) */
+ 
+-	// non-root process should not be allowed to set persona with uid/gid 0
+-	if (!kauth_cred_issuser(mycred) &&
+-	    (px_persona->pspi_uid == 0 || px_persona->pspi_gid == 0)) {
+-		error = EPERM;
+-	}
+-
+ 	if (persona) {
+ 		persona_put(persona);
+ 	}
+@@ -4137,14 +4133,28 @@
+ 		 * What a caller asking for a persona actually wants is its credential (uid/gid/groups),
+ 		 * not the persona object -- so apply that credential directly to the process instead of
+ 		 * failing the spawn with ESRCH (which left callers such as a package manager waiting
+-		 * forever for a child that was never started).  persona_proc_adopt()'s per-uid process
+-		 * accounting is skipped here; boot-time daemons do not churn enough persona-less root
+-		 * spawns for the count to drift.
++		 * forever for a child that was never started).
++		 *
++		 * And the count of processes per real uid follows, as proc_set_persona_internal() keeps
++		 * it: fork1() counted the new process under the parent's uid (mobile's), its exit takes
++		 * it off under the one it has then (root's).  Without that, every program spawned as
++		 * root took one away from root's count that had never been given, and the next process
++		 * of root's to exit once the count reached nothing panicked the kernel ("chgproccnt:
++		 * lost user").
+ 		 */
+-		(void)kauth_cred_proc_update(p, PROC_SETTOKEN_SETUGID,
++		/* proc_ucred_unsafe() is OK because p is a fork/exec/... child */
++		uid_t old_ruid = kauth_cred_getruid(proc_ucred_unsafe(p));
++		uid_t new_ruid;
++
++		kauth_cred_proc_update(p, PROC_SETTOKEN_SETUGID,
+ 		    ^bool (kauth_cred_t parent __unused, kauth_cred_t model) {
+ 			return kauth_cred_model_setpersona(model, px_persona);
+ 		});
++		new_ruid = kauth_cred_getruid(proc_ucred_unsafe(p));
++		if (new_ruid != old_ruid) {
++			(void)chgproccnt(new_ruid, 1);
++			(void)chgproccnt(old_ruid, -1);
++		}
+ 		return 0;
+ 	}
+ 
+--- a/iokit/Kernel/GenericARMPE.cpp
++++ b/iokit/Kernel/GenericARMPE.cpp
+@@ -209,6 +209,57 @@
+ 		return NULL;
+ 	}
+ 	return this;
++}
++
++/*
++ * MobileGestalt's WifiAddress answer (libMobileGestalt, MGIOKitSupport.c) reads /chosen
++ * mac-address-wifi0, then local-mac-address of a node named sdio, wlan or marconi-wifi, and
++ * failing all of them waits up to 5 seconds for an IONetworkController to be registered. This
++ * device tree has none of them and nothing here is an IONetworkController, so every process
++ * that asked waited the 5 seconds. The address published here is a locally administered one;
++ * AnnibaleWLAN still gives the radio's own address to its controller when there is a radio.
++ */
++static void
++publishWifiAddress(void)
++{
++	static const uint8_t address[6] = { 0x02, 0x72, 0x77, 0x00, 0x00, 0x01 };
++	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++
++	if (chosen != NULL && chosen->getProperty("mac-address-wifi0") == NULL) {
++		OSData * data = OSData::withBytes(address, sizeof(address));
++
++		if (data != NULL) {
++			chosen->setProperty("mac-address-wifi0", data);
++			data->release();
++		}
++	}
++	OSSafeReleaseNULL(chosen);
++}
++
++static void
++publishDefaultsNode(IORegistryEntry * dtRoot)
++{
++	IORegistryEntry * defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
++
++	if (defaults == NULL && dtRoot != NULL) {
++		defaults = new IORegistryEntry;
++		if (defaults != NULL && defaults->init()) {
++			defaults->setName("defaults", gIODTPlane);
++			defaults->setName("defaults");
++			defaults->attachToParent(dtRoot, gIODTPlane);
++		} else {
++			OSSafeReleaseNULL(defaults);
++		}
++	}
++	if (defaults != NULL && defaults->getProperty("no-effaceable-storage") == NULL) {
++		static const uint32_t kOne = 1;
++		OSData * flag = OSData::withBytes(&kOne, sizeof(kOne));
++		if (flag != NULL) {
++			defaults->setProperty("no-effaceable-storage", flag);
++			flag->release();
++		}
++	}
++	OSSafeReleaseNULL(defaults);
+ }
+ 
+ bool
+@@ -297,6 +348,8 @@
+ 		}
+ 	}
+ 
++	publishWifiAddress();
++	publishDefaultsNode(provider);
+ 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
+ 	registerService();
+ 
+@@ -345,6 +398,7 @@
+ 	/* Stand-ins for the closed graphics drivers that the iOS window server talks to. */
+ 	MiniIOSurfaceStart(this);
+ 	MiniIOMobileFramebufferStart(this);
++	MiniAppleARMBacklightStart(this);
+ 	MiniAppleKeyStoreStart();
+ 	MiniIONetworkStackStart();
+ 	return true;

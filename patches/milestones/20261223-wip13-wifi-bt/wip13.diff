@@ -1,0 +1,286 @@
+--- a/bsd/dev/hakios_dada_wifi.c
++++ b/bsd/dev/hakios_dada_wifi.c
+@@ -2254,20 +2254,20 @@
+ 		uint8_t p[7];
+ 		unsigned i;
+ 
+-		if (n < sizeof(p)) {
+-			return;
+-		}
+-		for (i = 0; i < sizeof(p); i++) {
+-			p[i] = bt_ring[(start + i) % BT_RING];
+-		}
+-		if (p[0] == 4 && p[1] == 0x0e && p[6] != 0 && said_refused++ < 40) {
+-			say("bt: the chip refuses command %#06x: status %#x\n", p[4] | p[5] << 8, p[6]);
+-		} else if (p[0] == 4 && p[1] == 0x0f && p[3] != 0 && said_refused++ < 40) {
+-			say("bt: the chip refuses command %#06x (status event): %#x\n", p[5] | p[6] << 8, p[3]);
+-		} else if (p[0] == 4 && p[1] == 0x3e && p[3] == 2 && said_adv++ < 8) {
+-			say("bt: LE advertising report to bluetoothd (%u bytes)\n", p[2]);
++		if (n >= sizeof(p)) {
++			for (i = 0; i < sizeof(p); i++) {
++				p[i] = bt_ring[(start + i) % BT_RING];
++			}
++			if (p[0] == 4 && p[1] == 0x0e && p[6] != 0 && said_refused++ < 40) {
++				say("bt: the chip refuses command %#06x: status %#x\n", p[4] | p[5] << 8, p[6]);
++			} else if (p[0] == 4 && p[1] == 0x0f && p[3] != 0 && said_refused++ < 40) {
++				say("bt: the chip refuses command %#06x (status event): %#x\n", p[5] | p[6] << 8, p[3]);
++			} else if (p[0] == 4 && p[1] == 0x3e && p[3] == 2 && said_adv++ < 8) {
++				say("bt: LE advertising report to bluetoothd (%u bytes)\n", p[2]);
++			}
+ 		}
+ 	}
++	bt_ring_in = bt_ring_staged;
+ }
+ 
+ /* Called with the ring lock. A complete local event can precede an incomplete wire
+@@ -2391,17 +2391,54 @@
+ 	say("bt: dropped non-H4 byte %#04x at packet boundary\n", b);
+ }
+ 
++/* up to max of the chip's bytes from bt_rx into dst (bt_ring_lock held, bt_uart_mtx taken here: the lock
++ * order is always bt_ring_lock -> bt_uart_mtx) */
++static uint32_t
++bt_drain_rx(uint8_t *dst, uint32_t max)
++{
++	uint32_t n;
++
++	if (bt_uart_mtx != NULL) {
++		lck_mtx_lock(bt_uart_mtx);
++	}
++	(void)bt_pull_locked();
++	n = bt_rx_len < max ? bt_rx_len : max;
++	if (n != 0) {
++		memcpy(dst, bt_rx, n);
++		memmove(bt_rx, bt_rx + n, bt_rx_len - n);
++		bt_rx_len -= n;
++	}
++	if (bt_uart_mtx != NULL) {
++		lck_mtx_unlock(bt_uart_mtx);
++	}
++	return n;
++}
++
+ /* the chip's bytes into the ring: whole H4 frames only, under the lock. The RX FIFO is drained through
+  * bt_rx; if the ring is full the bytes stay in bt_rx/FIFO and RFR stalls the controller without loss. */
+ static void
+ bt_ring_fill(void)
+ {
+-	(void)bt_pull();
+-	while (bt_rx_len != 0 && (bt_h4_discard || bt_ring_staged - bt_ring_out < BT_RING)) {
+-		uint8_t b = bt_rx[0];
++	uint8_t tmp[512];
+ 
+-		memmove(bt_rx, bt_rx + 1, --bt_rx_len);
+-		bt_ring_next_byte(b);
++	for (;;) {
++		uint32_t space = BT_RING - (bt_ring_staged - bt_ring_out);
++		uint32_t want, n;
++
++		if (bt_h4_discard) {
++			want = sizeof(tmp);
++		} else if (space == 0) {
++			break;
++		} else {
++			want = space < sizeof(tmp) ? space : sizeof(tmp);
++		}
++		n = bt_drain_rx(tmp, want);
++		if (n == 0) {
++			break;
++		}
++		for (uint32_t i = 0; i < n; i++) {
++			bt_ring_next_byte(tmp[i]);
++		}
+ 	}
+ }
+ 
+@@ -2637,6 +2674,12 @@
+ 		bt_say("iOS sends (channel)", p, n < 16 ? n : 16);
+ 	}
+ 	if (!bt_answer_vendor(p, n)) {
++		if (bt_ibs_asleep) {
++			uint8_t wake = IBS_WAKE_IND;
++
++			bt_ibs_asleep = false;
++			(void)bt_send(&wake, 1);
++		}
+ 		(void)bt_send(p, n);
+ 	}
+ }
+@@ -2964,6 +3007,12 @@
+ 		if (bt_answer_vendor(buf, n)) {
+ 			continue;
+ 		}
++		if (bt_ibs_asleep) {
++			uint8_t wake = IBS_WAKE_IND;
++
++			bt_ibs_asleep = false;
++			(void)bt_send(&wake, 1);
++		}
+ 		if (!bt_send(buf, n)) {         /* raw to the chip: bluetoothd already put the H4 type byte first */
+ 			error = EIO;
+ 		}
+--- a/osfmk/vm/vm_map_store.c
++++ b/osfmk/vm/vm_map_store.c
+@@ -63,7 +63,13 @@
+  */
+ #define VMGO_SMALL_CONFIG       1
+ 
+-#define VMGO_MAX_KDATA_SIZE     MiB(128)
++/*
++ * annibale: data allocations from 1 MB up are placed without guard objects. A guard object takes the
++ * next power of two and a chunk of 4 such slots, so the GPU's 2 to 8 MB buffers (one kernel data
++ * allocation each) used more than twice their size of the 2.2 GB data range and ran it out at about
++ * 1 GB of buffers (kernel-12377-cmd53-bo62). Data ranges hold no pointers.
++ */
++#define VMGO_MAX_KDATA_SIZE     MiB(1)
+ 
+ #define VMGO_CHUNK_LIMIT_2      MiB(64)
+ #define VMGO_CHUNK_LIMIT_3      MiB(2)
+--- a/pexpert/gen/device_tree.c
++++ b/pexpert/gen/device_tree.c
+@@ -276,24 +276,30 @@
+ 	return ref1 == ref2;
+ }
+ 
+-static char const *startingP;         // needed for find_entry
+-int find_entry(const char *propName, const char *propValue, DTEntry *entryH);
++/*
++ * The walk's place in the tree is the caller's own (`cursor`): with one static variable for it,
++ * two threads searching at the same time moved each other's walk out of the tree and panicked
++ * ("Device tree pointer outside of device tree region").
++ */
++static int find_entry(char const **cursor, const char *propName, const char *propValue, DTEntry *entryH);
+ 
+ int
+ SecureDTFindEntry(const char *propName, const char *propValue, DTEntry *entryH)
+ {
++	char const *cursor;
++
+ 	if (!DTInitialized) {
+ 		return kError;
+ 	}
+ 
+-	startingP = (char const *)DTRootNode;
+-	return find_entry(propName, propValue, entryH);
++	cursor = (char const *)DTRootNode;
++	return find_entry(&cursor, propName, propValue, entryH);
+ }
+ 
+-int
+-find_entry(const char *propName, const char *propValue, DTEntry *entryH)
++static int
++find_entry(char const **cursor, const char *propName, const char *propValue, DTEntry *entryH)
+ {
+-	DeviceTreeNode const *nodeP = (DeviceTreeNode const *) (void const *) startingP;
++	DeviceTreeNode const *nodeP = (DeviceTreeNode const *) (void const *) *cursor;
+ 	unsigned int k;
+ 
+ 	ASSERT_HEADER_IN_DT(nodeP, sizeof(DeviceTreeNode));
+@@ -301,14 +307,14 @@
+ 	if (nodeP->nProperties == 0) {
+ 		return kError;                        // End of the list of nodes
+ 	}
+-	startingP = (char const *) (nodeP + 1);
++	*cursor = (char const *) (nodeP + 1);
+ 
+ 	// Search current entry
+ 	for (k = 0; k < nodeP->nProperties; ++k) {
+-		DeviceTreeNodeProperty const *propP = (DeviceTreeNodeProperty const *) (void const *) startingP;
++		DeviceTreeNodeProperty const *propP = (DeviceTreeNodeProperty const *) (void const *) *cursor;
+ 		ASSERT_PROP_IN_DT(propP);
+ 
+-		startingP += sizeof(*propP) + ((propP->length + 3) & -4);
++		*cursor += sizeof(*propP) + ((propP->length + 3) & -4);
+ 
+ 		if (strcmp(propP->name, propName) == 0) {
+ 			if (propValue == NULL || strcmp((char const *)(propP + 1), propValue) == 0) {
+@@ -321,7 +327,7 @@
+ 
+ 	// Search child nodes
+ 	for (k = 0; k < nodeP->nChildren; ++k) {
+-		if (find_entry(propName, propValue, entryH) == kSuccess) {
++		if (find_entry(cursor, propName, propValue, entryH) == kSuccess) {
+ 			return kSuccess;
+ 		}
+ 	}
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -440,7 +440,7 @@
+ 	struct minisurf_result * info;
+ 	uint32_t width, height, format, bpe, ew, eh, bpr, alloc, offset, planeCount = 0;
+ 	uint32_t hsub, vsub;
+-	bool wide, onePlane = false;
++	bool wide, onePlane = false, lossless = false;
+ 	OSArray * planeInfo;
+ 	OSNumber * wrapped;
+ 	uint64_t needed;
+@@ -471,13 +471,30 @@
+ 	 * of its software one. One plane of BGRA here too; the framebuffer shows nothing else.
+ 	 */
+ 	if (format == 'b3a8') {
++		format = 'BGRA';
++		onePlane = true;
++	}
++	/*
++	 * iOS 26: what CoreAnimation makes the screen's surfaces of once it draws with Metal --
++	 * kCVPixelFormatType_Lossless_32BGRA, BGRA that Apple's GPU keeps compressed, described in
++	 * planes (the pixels and the compression's metadata). There is no compression here: one
++	 * plane of plain BGRA, which is what the display driver copies to the panel (it skipped
++	 * these, a plane count of more than none, and the panel kept the loader's picture).
++	 */
++	if (format == '&BGA') {
+ 		format = 'BGRA';
+ 		onePlane = true;
++		lossless = true;
+ 	}
+ 	ew = dictNumber(props, "IOSurfaceElementWidth", 1);
+ 	eh = dictNumber(props, "IOSurfaceElementHeight", 1);
+ 	bpe = dictNumber(props, "IOSurfaceBytesPerElement", 0);
+ 	offset = dictNumber(props, "IOSurfaceOffset", 0);
++	if (lossless) {
++		/* (the element geometry asked for is the compressed one's: plain pixels here) */
++		ew = eh = 1;
++		bpe = 4;
++	}
+ 	/*
+ 	 * No small cap on width or height: Vision's neural network passes flat tensors as one-row
+ 	 * surfaces millions of pixels wide ('L008', mediaanalysisd), which iOS accepts -- a surface
+@@ -602,6 +619,9 @@
+ 		bpe = planeCount ? s->planes[0].bytesPerElement : defaultBytesPerElement(format);
+ 	}
+ 	bpr = dictNumber(props, "IOSurfaceBytesPerRow", 0);
++	if (lossless && bpr < (uint64_t) width * 4) {
++		bpr = 0;
++	}
+ 	if (bpr == 0) {
+ 		if (planeCount) {
+ 			bpr = s->planes[0].bytesPerRow;
+--- a/bsd/dev/redwood_ufs.c
++++ b/bsd/dev/redwood_ufs.c
+@@ -418,13 +418,25 @@
+ static int
+ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *dst, const uint8_t *src)
+ {
+-	uint64_t bytes = count * ufs_page->part[part].block_size, started, waited_ms = 0;
++	uint64_t bytes, started, waited_ms = 0;
+ 	uint32_t seq = ++ufs_seq;
+ 	int64_t status;
+ 
+ 	if (ufs_dead || ufs_closing) {
+ 		return EIO;
++	}
++	/*
++	 * Only reads, and writes to the one partition the loader allows on LUN 0, may reach the
++	 * loader: any other non-READ request (a stray LUN 5 write path, say) is refused here.
++	 */
++	if (op != BLOCK_OP_READ &&
++	    !(ufs_write_part >= 0 && part == (uint32_t)ufs_write_part && part < BLOCK_MAX_PARTS && ufs_lun[part] == 0)) {
++		printf("ufs: refused %s request to partition %u: only the writable partition on LUN 0 may be written\n",
++		    op == BLOCK_OP_WRITE ? "write" : "other", part);
++		ufs_write_refused++;
++		return EROFS;
+ 	}
++	bytes = count * ufs_page->part[part].block_size;
+ 	if (op == BLOCK_OP_READ) {
+ 		if (part == ufs_last_part && lba == ufs_last_end) {
+ 			ufs_sequential++;

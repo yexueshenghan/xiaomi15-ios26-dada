@@ -1,0 +1,239 @@
+--- a/bsd/sys/redwood_audio.h
++++ b/bsd/sys/redwood_audio.h
+@@ -46,6 +46,17 @@
+ };
+ #define REDWOOD_AUDIO_PATCH_SWIFT_CLOCK _IOWR('r', 3, struct redwood_swift_clock_patch)
+ 
++/*
++ * ioctl(REDWOOD_AUDIO_SET_ROUTE): which output the sound is for on the phone -- the bottom+top
++ * speakers (0) or the earpiece on the top amplifier only, with GPIO67 high (1). The plug-in
++ * "Receiver" device asks for the earpiece the first time it starts playing, and "Speaker" asks
++ * for the speakers again when it starts. ('r', 2: 'r', 1 is the volume and 'r', 3 the Swift
++ * clock patch above.)
++ */
++#define REDWOOD_AUDIO_ROUTE_SPEAKER     0u
++#define REDWOOD_AUDIO_ROUTE_RECEIVER    1u
++#define REDWOOD_AUDIO_SET_ROUTE         _IOW('r', 2, uint32_t)
++
+ #ifdef KERNEL
+ #include <stdbool.h>
+ 
+@@ -58,6 +69,8 @@
+ void redwood_audio_set_sink(const char *name, redwood_audio_sink_t sink);
+ /* The volume iOS has set last (REDWOOD_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
+ bool redwood_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
++/* The output route iOS set last (REDWOOD_AUDIO_SET_ROUTE): false if it has set none; *generation counts the settings. */
++bool redwood_audio_route(uint32_t *route, uint32_t *generation);
+ void redwood_audio_init(void);
+ void redwood_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
+ void redwood_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */
+--- a/bsd/dev/redwood_audio.c
++++ b/bsd/dev/redwood_audio.c
+@@ -264,6 +264,9 @@
+ /* the speakers' volume, as iOS sets it (sys/redwood_audio.h): kept for the sink's driver to look at */
+ static uint32_t volume_below, volume_generation;
+ static bool volume_muted;
++
++/* which output the sound is for (REDWOOD_AUDIO_SET_ROUTE): speakers or earpiece */
++static uint32_t audio_route = REDWOOD_AUDIO_ROUTE_SPEAKER, route_generation;
+ 
+ static bool
+ swift_clock_build_patch(uint32_t out[9], uint32_t numer, uint32_t denom, unsigned *shift_out, uint64_t *magic_out)
+@@ -390,6 +393,25 @@
+ 
+ 	if (command == REDWOOD_AUDIO_PATCH_SWIFT_CLOCK) {
+ 		return audio_patch_swift_clock((struct redwood_swift_clock_patch *)data);
++	}
++	if (command == REDWOOD_AUDIO_SET_ROUTE) {
++		uint32_t route = *(const uint32_t *)data;
++		bool changed;
++
++		if (route != REDWOOD_AUDIO_ROUTE_SPEAKER && route != REDWOOD_AUDIO_ROUTE_RECEIVER) {
++			return EINVAL;
++		}
++		lck_mtx_lock(&audio_lock);
++		changed = route != audio_route || route_generation == 0;
++		if (changed) {
++			audio_route = route;
++			route_generation++;
++		}
++		lck_mtx_unlock(&audio_lock);
++		if (changed) {
++			printf("redwood-audio: route -> %s\n", route == REDWOOD_AUDIO_ROUTE_RECEIVER ? "receiver" : "speaker");
++		}
++		return 0;
+ 	}
+ 	if (command != REDWOOD_AUDIO_SET_VOLUME) {
+ 		return ENOTTY;
+@@ -415,6 +437,16 @@
+ 	return *generation != 0;
+ }
+ 
++bool
++redwood_audio_route(uint32_t *route, uint32_t *generation)
++{
++	lck_mtx_lock(&audio_lock);
++	*route = audio_route;
++	*generation = route_generation;
++	lck_mtx_unlock(&audio_lock);
++	return *generation != 0;
++}
++
+ static const struct cdevsw audio_cdevsw = {
+ 	.d_open = audio_open, .d_close = audio_close, .d_read = eno_rdwrt, .d_write = audio_write,
+ 	.d_ioctl = audio_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+--- a/bsd/dev/hakios_dada_amp.c
++++ b/bsd/dev/hakios_dada_amp.c
+@@ -137,6 +137,10 @@
+ #define CS35_IRQ1_MASK_3        0x10118
+ #define CS35_TEST_KEY           0x40
+ #define CS35_GAIN_DB            18u
++/* the earpiece is on the top amplifier (0x42, TDM slot 1) alone, through GPIO67 high; a conservative
++ * gain until the earpiece is measured (boot-arg dadarcv_gain overrides it) */
++#define CS35_RCV_GAIN_DB        10u
++#define CS35_RCV_GPIO           67
+ 
+ static bool
+ amp_write(uint8_t address, uint32_t reg, uint32_t value)
+@@ -159,6 +163,8 @@
+ }
+ 
+ static uint32_t amps_ready;     /* bit per amplifier set up */
++static uint32_t amp_active_mask = 0x3u; /* bit per amplifier the current route uses: 0x3 speakers (0x40 bottom, 0x42 top), 0x2 earpiece (0x42 top only) */
++static bool amp_receiver_mode;  /* the current route is the earpiece */
+ 
+ /* both set up (true if either is); powered down */
+ bool hakios_dada_amp_setup(void);
+@@ -198,6 +204,49 @@
+ 		say("the %s speaker's amplifier %s\n", amps[i].name, ok ? "set up" : "could not be set up");
+ 	}
+ 	return amps_ready != 0;
++}
++
++/*
++ * The output route, called by the sound's feeder (hakios_dada_audio.c) only while both amplifiers
++ * are powered down: no I2C traffic races the feeder and no pop reaches the transducers. The
++ * earpiece is the top amplifier on TDM slot 1 with GPIO67 high (Android's "rcv_gpio_high"), at a
++ * conservative gain; the speakers are both amplifiers with GPIO67 low ("rcv_gpio_low") and the
++ * usual gain. (Called with the amplifiers off: amp_update() only writes the gain register.)
++ */
++void hakios_dada_amp_set_route(bool receiver);
++
++void
++hakios_dada_amp_set_route(bool receiver)
++{
++	if (receiver) {
++		uint32_t gain = CS35_RCV_GAIN_DB;
++
++		(void)PE_parse_boot_argn("dadarcv_gain", &gain, sizeof(gain));
++		if (gain > 31u) {
++			gain = 31u;     /* CS35_AMP_GAIN bits 9:5: 5 bits */
++		}
++		hakios_dada_gpio_out(CS35_RCV_GPIO, true);      /* high: the earpiece path */
++		delay_for_interval(2, NSEC_PER_MSEC);
++		if (amps_ready & 0x2u) {
++			(void)amp_update(amps[1].address, CS35_AMP_GAIN, 0x3e0, gain << 5);
++		}
++		amp_active_mask = 0x2u;                         /* top 0x42 only: the bottom 0x40 stays off */
++		amp_receiver_mode = true;
++		say("damp: route -> %s (gpio67=%d, mask=%#x, top_gain=%u dB)\n", amp_receiver_mode ? "receiver" : "speaker", 1,
++		    amp_active_mask, gain);
++	} else {
++		hakios_dada_gpio_out(CS35_RCV_GPIO, false);     /* low: the speaker path */
++		delay_for_interval(2, NSEC_PER_MSEC);
++		for (unsigned i = 0; i < sizeof(amps) / sizeof(amps[0]); i++) {
++			if (amps_ready & (1u << i)) {
++				(void)amp_update(amps[i].address, CS35_AMP_GAIN, 0x3e0, CS35_GAIN_DB << 5);
++			}
++		}
++		amp_active_mask = 0x3u;                         /* bottom 0x40 and top 0x42 */
++		amp_receiver_mode = false;
++		say("damp: route -> %s (gpio67=%d, mask=%#x, top_gain=%u dB)\n", amp_receiver_mode ? "receiver" : "speaker", 0,
++		    amp_active_mask, CS35_GAIN_DB);
++	}
+ }
+ 
+ void hakios_dada_amp_power(bool on);
+@@ -211,6 +260,9 @@
+ 		if (!(amps_ready & (1u << i))) {
+ 			continue;
+ 		}
++		if (on && !(amp_active_mask & (1u << i))) {
++			continue;       /* not on this route (the earpiece leaves the bottom amplifier off) */
++		}
+ 		if (on) {
+ 			(void)(amp_update(a, CS35_ASP_ENABLES1, 1u << 16, 1u << 16) && amp_write(a, CS35_TEST_KEY, 0x55) &&
+ 			    amp_write(a, CS35_TEST_KEY, 0xaa) && amp_write(a, 0x2084, 0x000f1aa0u) && amp_write(a, CS35_TEST_KEY, 0xcc) &&
+--- a/bsd/dev/hakios_dada_audio.c
++++ b/bsd/dev/hakios_dada_audio.c
+@@ -50,6 +50,7 @@
+ extern void (*hakios_adsp_gpr_event)(uint32_t opcode, uint32_t token, const uint32_t *words, uint32_t length);
+ extern bool hakios_dada_amp_setup(void);
+ extern void hakios_dada_amp_power(bool on);
++extern void hakios_dada_amp_set_route(bool receiver);
+ extern void hakios_dada_amp_status(const char *when);
+ 
+ #define APPS_SMMU_PHYS          0x15000000UL
+@@ -669,11 +670,25 @@
+ feeder(void)
+ {
+ 	uint32_t next = 0, quiet = QUIET_PERIODS, reported = 0;
++	uint32_t applied_gen = 0;
+ 	bool amps_on = false;
+ 	uint64_t last_report = mach_absolute_time(), now, interval;
+ 
+ 	nanoseconds_to_absolutetime(10ull * NSEC_PER_SEC, &interval);
+ 	for (;;) {
++		/* the route iOS asks for (ioctl REDWOOD_AUDIO_SET_ROUTE): power down first, so the
++		 * amplifiers' GPIO67 and gain change with no sound in them (no pop, no I2C race) */
++		uint32_t want_route = 0, want_gen = 0;
++
++		if (redwood_audio_route(&want_route, &want_gen) && want_gen != applied_gen) {
++			if (amps_on) {
++				hakios_dada_amp_power(false);
++				amps_on = false;
++				say("route change: the amplifiers off\n");
++			}
++			hakios_dada_amp_set_route(want_route == REDWOOD_AUDIO_ROUTE_RECEIVER);
++			applied_gen = want_gen;
++		}
+ 		while (sent_count - done_count < IN_FLIGHT) {
+ 			bool loud = fill_period(next % SLOTS);
+ 
+@@ -1110,10 +1125,13 @@
+ mic_swr_up(void)
+ {
+ 	vm_offset_t lpi, tlmm, va;
+-	uint32_t v[5], gain = 10, mode = 3, rate = 0, vol = 20, hw, cfg, chen = 0;
++	uint32_t v[5], gain = 6, mode = 3, rate = 0, vol = 6, hw, cfg, chen = 0;
+ 	uint8_t id[4] = { 0 }, b, scp = 0;
+ 	bool ok, linked = false;
+ 
++	/* a fresh attempt: a failure before does not leave the codec marked broken or half found */
++	swr_broken = false;
++	wcd_dev = 0;
+ 	(void)PE_parse_boot_argn("dadamic_lane", &mic_lane, sizeof(mic_lane));
+ 	(void)PE_parse_boot_argn("dadamic_si", &mic_si, sizeof(mic_si));
+ 	(void)PE_parse_boot_argn("dadamic_mport", &mic_mport, sizeof(mic_mport));
+@@ -1123,6 +1141,7 @@
+ 	(void)PE_parse_boot_argn("dadamic_rate", &rate, sizeof(rate));
+ 	(void)PE_parse_boot_argn("dadamic_vol", &vol, sizeof(vol));
+ 	(void)PE_parse_boot_argn("dadamic_chen", &chen, sizeof(chen));
++	say("mic: ADC1 gain %u (0..20), TX decimator vol %u (dB)\n", gain, vol);
+ 
+ 	/* the DSP's votes and clocks: macros, digital codec, the TX core clock (0x30c, the TX macro's and its SoundWire's) and VA's */
+ 	v[0] = 1;
+@@ -1447,8 +1466,11 @@
+ 		if (!up) {
+ 			up = mic_swr_up();
+ 			if (!up) {
+-				say("mic: the microphone's path did not come up: iOS hears silence\n");
+-				return;
++				/* not fatal: the next open of /dev/redwood-mic tries again (the app may
++				 * close and reopen; the codec may come up on the second attempt) */
++				say("mic: the microphone's path did not come up: trying again\n");
++				delay_for_interval(1000, NSEC_PER_MSEC);
++				continue;
+ 			}
+ 			if (amic != 1) {
+ 				mic_select_amic(amic - 1);

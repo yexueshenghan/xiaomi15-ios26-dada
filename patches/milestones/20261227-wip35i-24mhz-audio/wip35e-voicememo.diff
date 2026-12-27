@@ -1,0 +1,234 @@
+# wip35e-voicememo: mic-publishing vendor for FigCaptureSourceBackingsProvider (VoiceMemos mic source)
+# Root cause (read-only RCA /tmp/voicememo-rca.report): +[BWFigCaptureDeviceVendor sharedCaptureDeviceVendor]
+#   returns nil, so _csu_createSourceInfoDictionariesFromAVCaptureSessionPlistForCaptureDeviceIDs
+#   (CMCapture+0x244ac8) sends -copyDeviceForPublishingWithID:@"Default" to nil -> V53/AVCaptureSession.plist
+#   'soun'/Microphone entry is never published -> _hasMicSource=0 -> AVCaptureDevice.default(for:.audio)=nil.
+# Kernel: UNCHANGED (reused wip35c mach.development.bcm2837 19,740,928 B sha256 15b9e842…)
+# Cmdline: UNCHANGED (656 B sha256 00cfbc40…)
+# Ramdisk: wip35d-ramdisk.apfs (b716af6a…) -> wip35e-ramdisk.apfs (d99f0e2f…), 73,199,616 B
+# Only 1 file changed (other 941 entries byte-identical; manifest 942 lines unchanged):
+#   lib/libredwood_torch.dylib   (rebuilt arm64e ad-hoc dylib, 88,304 -> 88,656 B, sha256 0c08cf7428c0be3e30ecb9bd0155cf6af0f1fb94b8d65a4325bef31f949b14d0)
+# Changes in redwood_torch_dylib.c:
+#   * caller_is_mic_publishing(unslid): exact RA whitelist 0x244ac8 (copyDeviceForPublishing caller)
+#     and 0x46ae2c (_populateStreamsFromDeviceVendor caller) -> dedicated mic_vendor instance
+#   * +[RedwoodFlashlightVendor copyDeviceForPublishingWithID:error:] ("@@:@^i"): *err=0, returns +1 retained placeholder Device
+#   * +[RedwoodFlashlightVendor copyStreamsFromDevice:positions:deviceTypes:deviceClientPriority:allowsStreamControlLoss:error:]
+#     ("@@:@@@iB^i"): *err=-12780, returns NULL (container init fails cleanly)
+#   * takeBackDevice:... returns early when self == mic_vendor (never touches flashlight_set_permille(0) / current_level)
+#   * say(): console_fd closed when stderr already is /dev/console (no duplicate lines in cameracaptured)
+#   * FigFlashlight 3 ranges unchanged; 0x49da20/0x277a8/0x46bc24/0x328b84 etc. still get nil.
+
+--- a/libredwood_torch_dylib.c (wip35d, source of dylib sha256 1f98778f…)
++++ b/libredwood_torch_dylib.c (wip35e, built to libredwood_torch.dylib sha256 0c08cf74…)
+@@ -1,5 +1,7 @@
+ /*
+- * libredwood_torch.dylib: iOS 26 FigFlashlight -> /dev/redwood-torch bridge
++ * libredwood_torch.dylib: iOS 26 FigFlashlight -> /dev/redwood-torch bridge,
++ * plus a minimal mic-publishing vendor so FigCaptureSourceBackingsProvider can
++ * publish the built-in Microphone source (V53/AVCaptureSession.plist 'soun').
+  * Injected into cameracaptured and mediaserverd; inert if /dev/redwood-torch is absent.
+  */
+ #include <CoreFoundation/CoreFoundation.h>
+@@ -15,6 +17,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ #include <mach-o/dyld.h>
+ #include <mach-o/loader.h>
+@@ -29,6 +32,7 @@
+ 
+ static Class vendor_cls, device_cls, stream_cls;
+ static id vendor_singleton;
++static id mic_vendor;   /* separate instance: never touches torch_fd / current_level */
+ static pthread_mutex_t vendor_lock = PTHREAD_MUTEX_INITIALIZER;
+ static IMP orig_shared_vendor;
+ static IMP orig_shared_vendor_with_func;
+@@ -125,6 +129,41 @@
+ 	}
+ 	if (err) *err = 0;
+ 	return class_createInstance(device_cls, 0);
++}
++
++/*
++ * Mic-publishing placeholder vendor methods (called by CMCapture's
++ * FigCaptureSourceBackingsProvider path when mic_vendor is handed out).
++ */
++
++/* -copyDeviceForPublishingWithID:error:  (@@:@^i) */
++static id
++fl_copy_device_for_publishing(__unused id self, __unused SEL _cmd, id deviceID, int *err)
++{
++	static unsigned logs = 0;
++	if (err) *err = 0;
++	if (logs < 16) {
++		logs++;
++		say("redwood-torch: copyDeviceForPublishingWithID -> placeholder\n");
++	}
++	(void)deviceID;
++	/* copy* ownership: caller receives +1 retained instance. */
++	return class_createInstance(device_cls, 0);
++}
++
++/* -copyStreamsFromDevice:positions:deviceTypes:deviceClientPriority:allowsStreamControlLoss:error: (@@:@@@iB^i) */
++static id
++fl_copy_streams_from_device(__unused id self, __unused SEL _cmd, __unused id dev,
++    __unused id positions, __unused id deviceTypes, __unused int prio,
++    __unused BOOL allowLoss, int *err)
++{
++	static unsigned logs = 0;
++	if (logs < 16) {
++		logs++;
++		say("redwood-torch: copyStreamsFromDevice -> NULL (err -12780)\n");
++	}
++	if (err) *err = -12780;
++	return NULL;
+ }
+ 
+ /* iOS 16 signature */
+@@ -158,18 +197,20 @@
+ 
+ /* iOS 16 signature */
+ static void
+-fl_take_back(__unused id self, __unused SEL _cmd, __unused id dev,
++fl_take_back(id self, __unused SEL _cmd, __unused id dev,
+     __unused int client, __unused BOOL inform)
+ {
++	if (self == mic_vendor) return;   /* never touch the torch for mic vendor */
+ 	current_level = 0.0f;
+ 	flashlight_set_permille(0);
+ }
+ 
+ /* iOS 26 signature (added prefersDeviceInvalidatedImmediately:) */
+ static void
+-fl_take_back_ios26(__unused id self, __unused SEL _cmd, __unused id dev,
++fl_take_back_ios26(id self, __unused SEL _cmd, __unused id dev,
+     __unused int client, __unused BOOL inform, __unused BOOL immediate)
+ {
++	if (self == mic_vendor) return;   /* never touch the torch for mic vendor */
+ 	current_level = 0.0f;
+ 	flashlight_set_permille(0);
+ }
+@@ -266,8 +307,21 @@
+  *                            (sites 0x1ae984aa4, 0x1ae984c98)
+  *   0x1ae986110-0x1ae9862e4  FigFlashlight device release / takeBackDevice:...
+  *                            (site 0x1ae986180)
++ *
++ * Separately, the mic-publishing path in FigCaptureSourceBackingsProvider gets
++ * its OWN vendor instance (mic_vendor), only at these two exact call sites
++ * (RA of bl +[BWFigCaptureDeviceVendor sharedCaptureDeviceVendor]):
++ *   0x244ac8  _csu_createSourceInfoDictionariesFromAVCaptureSessionPlistForCaptureDeviceIDs
++ *             (site 0x1aeb8aac4; next 0x1aeb8aac8 - base)
++ *   0x46ae2c  -[FigCaptureSourceStreamsContainer _populateStreamsFromDeviceVendorForPosition:...]
++ *             (site 0x1aedb0e28; next 0x1aedb0e2c - base)
++ * so copyDeviceForPublishingWithID:@"Default" returns a placeholder device
++ * and the V53/AVCaptureSession.plist 'soun'/Microphone source gets published.
++ * Every other caller still gets the original return value (nil).
+  */
+ #define CMCAPTURE_IMAGE_BASE 0x1ae946000UL
++#define MIC_PUBLISH_CALLER_COPY_DEVICE  0x244ac8UL
++#define MIC_PUBLISH_CALLER_POPULATE     0x46ae2cUL
+ static const struct {
+ 	uintptr_t lo, hi;
+ } flashlight_code[] = {
+@@ -315,6 +369,13 @@
+ 	return false;
+ }
+ 
++static bool
++caller_is_mic_publishing(uintptr_t unslid)
++{
++	uintptr_t off = unslid - CMCAPTURE_IMAGE_BASE;
++	return off == MIC_PUBLISH_CALLER_COPY_DEVICE || off == MIC_PUBLISH_CALLER_POPULATE;
++}
++
+ static id
+ get_flashlight_vendor(void)
+ {
+@@ -328,6 +389,20 @@
+ }
+ 
+ static id
++get_mic_vendor(void)
++{
++	pthread_mutex_lock(&vendor_lock);
++	if (mic_vendor == NULL && vendor_cls != Nil) {
++		mic_vendor = class_createInstance(vendor_cls, 0);
++		say("redwood-torch: created dedicated RedwoodFlashlightVendor for mic publishing\n");
++	}
++	pthread_mutex_unlock(&vendor_lock);
++	return mic_vendor;
++}
++
++static unsigned mic_vendor_logs;
++
++static id
+ hook_shared_vendor(id self, SEL _cmd)
+ {
+ 	void *ra = __builtin_return_address(0);
+@@ -337,6 +412,14 @@
+ 	if (caller_is_fig_flashlight(ra, &off)) {
+ 		return get_flashlight_vendor();
+ 	}
++	if (off != 0 && caller_is_mic_publishing(off)) {
++		if (mic_vendor_logs < 32) {
++			mic_vendor_logs++;
++			say("redwood-torch: sharedCaptureDeviceVendor from CMCapture+%#lx -> mic vendor\n",
++			    (unsigned long)(off - CMCAPTURE_IMAGE_BASE));
++		}
++		return get_mic_vendor();
++	}
+ 	if (non_flashlight_logs < 32) {
+ 		non_flashlight_logs++;
+ 		if (off != 0) {
+@@ -360,6 +443,14 @@
+ 	if (caller_is_fig_flashlight(ra, &off)) {
+ 		return get_flashlight_vendor();
+ 	}
++	if (off != 0 && caller_is_mic_publishing(off)) {
++		if (mic_vendor_logs < 32) {
++			mic_vendor_logs++;
++			say("redwood-torch: sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction from CMCapture+%#lx -> mic vendor\n",
++			    (unsigned long)(off - CMCAPTURE_IMAGE_BASE));
++		}
++		return get_mic_vendor();
++	}
+ 	if (non_flashlight_logs < 32) {
+ 		non_flashlight_logs++;
+ 		if (off != 0) {
+@@ -406,6 +497,12 @@
+ 		    sel_registerName("copyDeviceForClient:informClientWhenDeviceAvailableAgain:error:"),
+ 		    (IMP)fl_copy_device, "@@:iB^i");
+ 		class_addMethod(vendor_cls,
++		    sel_registerName("copyDeviceForPublishingWithID:error:"),
++		    (IMP)fl_copy_device_for_publishing, "@@:@^i");
++		class_addMethod(vendor_cls,
++		    sel_registerName("copyStreamsFromDevice:positions:deviceTypes:deviceClientPriority:allowsStreamControlLoss:error:"),
++		    (IMP)fl_copy_streams_from_device, "@@:@@@iB^i");
++		class_addMethod(vendor_cls,
+ 		    sel_registerName("copyStreamForFlashlightWithPosition:deviceType:forDevice:"),
+ 		    (IMP)fl_copy_stream, "@@:ii@");
+ 		class_addMethod(vendor_cls,
+@@ -497,6 +594,15 @@
+ 		return;
+ 	}
+ 	console_fd = open("/dev/console", O_WRONLY | O_CLOEXEC);
++	/* cameracaptured's stderr already goes to /dev/console: don't print each line twice. */
++	if (console_fd >= 0) {
++		struct stat se, sc;
++		if (fstat(2, &se) == 0 && fstat(console_fd, &sc) == 0 &&
++		    se.st_dev == sc.st_dev && se.st_rdev == sc.st_rdev) {
++			close(console_fd);
++			console_fd = -1;
++		}
++	}
+ 	say("redwood-torch: active in %s (pid %d, fd %d)\n", prog, getpid(), torch_fd);
+ 	setup_classes();
+ 	(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
+
+
+# Build: xcrun --sdk <HOME>/ios26-dada-work/iPhoneOS-SDKs/iPhoneOS26.0.sdk clang -arch arm64e -miphoneos-version-min=16.0 -dynamiclib -O2 -install_name /redwood/lib/libredwood_torch.dylib -framework CoreFoundation
+#        codesign --force --sign - --timestamp=none
+# Dylib: 88,656 B, arm64e, ad-hoc, LC_UUID E02AF4E6-55FA-30B2-A48E-900AF50365D7, sha256 0c08cf7428c0be3e30ecb9bd0155cf6af0f1fb94b8d65a4325bef31f949b14d0
+# Payload: scratch/wip26-work/wip35e-voicememo.bin 92,941,304 B sha256 413cbb669ab9bc21b9a7c12d219975aba8e6cd13884230f5106798288487585f

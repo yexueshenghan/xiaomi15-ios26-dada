@@ -1,0 +1,541 @@
+--- a/bsd/sys/redwood_audio.h
++++ b/bsd/sys/redwood_audio.h
+@@ -46,6 +46,17 @@
+ };
+ #define REDWOOD_AUDIO_PATCH_SWIFT_CLOCK _IOWR('r', 3, struct redwood_swift_clock_patch)
+ 
++/*
++ * ioctl(REDWOOD_AUDIO_SET_ROUTE): which output the sound is for on the phone -- the bottom+top
++ * speakers (0) or the earpiece on the top amplifier only, with GPIO67 high (1). The plug-in
++ * "Receiver" device asks for the earpiece the first time it starts playing, and "Speaker" asks
++ * for the speakers again when it starts. ('r', 2: 'r', 1 is the volume and 'r', 3 the Swift
++ * clock patch above.)
++ */
++#define REDWOOD_AUDIO_ROUTE_SPEAKER     0u
++#define REDWOOD_AUDIO_ROUTE_RECEIVER    1u
++#define REDWOOD_AUDIO_SET_ROUTE         _IOW('r', 2, uint32_t)
++
+ #ifdef KERNEL
+ #include <stdbool.h>
+ 
+@@ -58,6 +69,8 @@
+ void redwood_audio_set_sink(const char *name, redwood_audio_sink_t sink);
+ /* The volume iOS has set last (REDWOOD_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
+ bool redwood_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
++/* The output route iOS set last (REDWOOD_AUDIO_SET_ROUTE): false if it has set none; *generation counts the settings. */
++bool redwood_audio_route(uint32_t *route, uint32_t *generation);
+ void redwood_audio_init(void);
+ void redwood_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
+ void redwood_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */
+--- a/bsd/dev/redwood_audio.c
++++ b/bsd/dev/redwood_audio.c
+@@ -265,6 +265,9 @@
+ static uint32_t volume_below, volume_generation;
+ static bool volume_muted;
+ 
++/* which output the sound is for (REDWOOD_AUDIO_SET_ROUTE): speakers or earpiece */
++static uint32_t audio_route = REDWOOD_AUDIO_ROUTE_SPEAKER, route_generation;
++
+ static bool
+ swift_clock_build_patch(uint32_t out[9], uint32_t numer, uint32_t denom, unsigned *shift_out, uint64_t *magic_out)
+ {
+@@ -391,6 +394,25 @@
+ 	if (command == REDWOOD_AUDIO_PATCH_SWIFT_CLOCK) {
+ 		return audio_patch_swift_clock((struct redwood_swift_clock_patch *)data);
+ 	}
++	if (command == REDWOOD_AUDIO_SET_ROUTE) {
++		uint32_t route = *(const uint32_t *)data;
++		bool changed;
++
++		if (route != REDWOOD_AUDIO_ROUTE_SPEAKER && route != REDWOOD_AUDIO_ROUTE_RECEIVER) {
++			return EINVAL;
++		}
++		lck_mtx_lock(&audio_lock);
++		changed = route != audio_route || route_generation == 0;
++		if (changed) {
++			audio_route = route;
++			route_generation++;
++		}
++		lck_mtx_unlock(&audio_lock);
++		if (changed) {
++			printf("redwood-audio: route -> %s\n", route == REDWOOD_AUDIO_ROUTE_RECEIVER ? "receiver" : "speaker");
++		}
++		return 0;
++	}
+ 	if (command != REDWOOD_AUDIO_SET_VOLUME) {
+ 		return ENOTTY;
+ 	}
+@@ -411,6 +433,16 @@
+ 	*below = volume_below;
+ 	*muted = volume_muted;
+ 	*generation = volume_generation;
++	lck_mtx_unlock(&audio_lock);
++	return *generation != 0;
++}
++
++bool
++redwood_audio_route(uint32_t *route, uint32_t *generation)
++{
++	lck_mtx_lock(&audio_lock);
++	*route = audio_route;
++	*generation = route_generation;
+ 	lck_mtx_unlock(&audio_lock);
+ 	return *generation != 0;
+ }
+--- a/bsd/dev/hakios_dada_amp.c
++++ b/bsd/dev/hakios_dada_amp.c
+@@ -117,6 +117,7 @@
+ #define CS35_REFCLK_INPUT       0x2c04
+ #define CS35_GLOBAL_SAMPLE_RATE 0x2c0c
+ #define CS35_FS_MON_0           0x2d10
++#define CS35_VBST_CTL_2         0x3804
+ #define CS35_BST_IPK_CTL        0x3808
+ #define CS35_BST_RSVD_1         0x3850
+ #define CS35_ASP_ENABLES1       0x4800
+@@ -136,7 +137,18 @@
+ #define CS35_IRQ1_MASK_2        0x10114
+ #define CS35_IRQ1_MASK_3        0x10118
+ #define CS35_TEST_KEY           0x40
+-#define CS35_GAIN_DB            18u
++/* source: ShengCs35l43.h (SharkyWOA 1:1). The amplifier's own DSP protection is bypassed here:
++ * zero-cross gain updates keep gain changes quiet, and the chip's DC high-pass filter keeps DC
++ * and sub-sonic energy out of the micro-speaker's diaphragm. */
++#define CS35_AMP_GAIN_ZC        (1u << 10)
++#define CS35_AMP_HPF_EN         (1u << 15)
++/* Android plays at +18.5 dB with the Halo DSP's protection; without it 18 dB is too high (mechanical
++ * clipping / VPBR droop). 14 dB still plays loud and leaves 4 dB of analog headroom (dadaspk_gain overrides) */
++#define CS35_SPK_GAIN_DB        14u
++/* the earpiece is on the top amplifier (0x42, TDM slot 1) alone, through GPIO67 high; a conservative
++ * gain until the earpiece is measured (boot-arg dadarcv_gain overrides it) */
++#define CS35_RCV_GAIN_DB        10u
++#define CS35_RCV_GPIO           67
+ 
+ static bool
+ amp_write(uint8_t address, uint32_t reg, uint32_t value)
+@@ -159,13 +171,29 @@
+ }
+ 
+ static uint32_t amps_ready;     /* bit per amplifier set up */
++static uint32_t amp_active_mask = 0x3u; /* bit per amplifier the current route uses: 0x3 speakers (0x40 bottom, 0x42 top), 0x2 earpiece (0x42 top only) */
++static bool amp_receiver_mode;  /* the current route is the earpiece */
+ 
+ /* both set up (true if either is); powered down */
+ bool hakios_dada_amp_setup(void);
+ 
++static uint32_t
++amp_gain_db(const char *arg, uint32_t fallback)
++{
++	uint32_t gain = fallback;
++
++	(void)PE_parse_boot_argn(arg, &gain, sizeof(gain));
++	if (gain > 31u) {
++		gain = 31u;     /* CS35_AMP_GAIN bits 9:5: 5 bits */
++	}
++	return gain;
++}
++
+ bool
+ hakios_dada_amp_setup(void)
+ {
++	uint32_t spk_gain = amp_gain_db("dadaspk_gain", CS35_SPK_GAIN_DB);
++
+ 	/* the top amplifier's speaker, not the earpiece (Android's pin state "rcv_gpio_low") */
+ 	hakios_dada_gpio_out(67, false);
+ 	for (unsigned i = 0; i < sizeof(amps) / sizeof(amps[0]); i++) {
+@@ -174,6 +202,8 @@
+ 		    amp_write(a, CS35_IRQ1_MASK_1, 0xffffffffu) && amp_write(a, CS35_IRQ1_MASK_2, 0xffffffffu) &&
+ 		    amp_write(a, CS35_IRQ1_MASK_3, 0xffffffffu) &&
+ 		    amp_update(a, CS35_ALIVE_DCIN_WD, 0x7f, 1u << 1 | 1u) &&
++		    /* Class-H boost default (LIM_EN=0), as Android's / Sheng's board values */
++		    amp_update(a, CS35_VBST_CTL_2, 0x04u, 0u) &&
+ 		    amp_update(a, CS35_BST_IPK_CTL, 0x7f, (4000u - 1600u) / 50u + 0x10u) &&
+ 		    amp_update(a, CS35_ASP_CONTROL3, 0x3, 0x3) &&
+ 		    amp_update(a, CS35_GPIO_PAD_CONTROL, 0x07000000u, 4u << 24) &&
+@@ -188,9 +218,10 @@
+ 		    amp_update(a, CS35_REFCLK_INPUT, 0x10, 0) && amp_update(a, CS35_REFCLK_INPUT, 0x7, 0) &&
+ 		    amp_update(a, CS35_REFCLK_INPUT, 0x800, 0) && amp_update(a, CS35_REFCLK_INPUT, 0x10, 0x10) &&
+ 		    amp_write(a, CS35_FS_MON_0, 71u | 115u << 12) &&
+-		    /* the amplifier plays ASP RX1, its slot; gain; 4 ms soft ramp */
++		    /* the amplifier plays ASP RX1, its slot; gain with ZC; HPF + 4 ms soft ramp */
+ 		    amp_update(a, CS35_DACPCM1_INPUT, 0x3f, 0x08) && amp_update(a, CS35_ASP_FRAME_CONTROL5, 0x3f, i) &&
+-		    amp_update(a, CS35_AMP_GAIN, 0x3e0, CS35_GAIN_DB << 5) && amp_update(a, CS35_AMP_CTRL, 0x7, 4);
++		    amp_update(a, CS35_AMP_GAIN, CS35_AMP_GAIN_ZC | 0x3e0u, CS35_AMP_GAIN_ZC | (spk_gain << 5)) &&
++		    amp_update(a, CS35_AMP_CTRL, CS35_AMP_HPF_EN | 0x7u, CS35_AMP_HPF_EN | 4u);
+ 
+ 		if (ok) {
+ 			amps_ready |= 1u << i;
+@@ -200,6 +231,48 @@
+ 	return amps_ready != 0;
+ }
+ 
++/*
++ * The output route, called by the sound's feeder (hakios_dada_audio.c) only while both amplifiers
++ * are powered down: no I2C traffic races the feeder and no pop reaches the transducers. The
++ * earpiece is the top amplifier on TDM slot 1 with GPIO67 high (Android's "rcv_gpio_high"), at a
++ * conservative gain; the speakers are both amplifiers with GPIO67 low ("rcv_gpio_low") and the
++ * usual gain. (Called with the amplifiers off: amp_update() only writes the gain register.)
++ */
++void hakios_dada_amp_set_route(bool receiver);
++
++void
++hakios_dada_amp_set_route(bool receiver)
++{
++	if (receiver) {
++		uint32_t gain = amp_gain_db("dadarcv_gain", CS35_RCV_GAIN_DB);
++
++		hakios_dada_gpio_out(CS35_RCV_GPIO, true);      /* high: the earpiece path */
++		delay_for_interval(2, NSEC_PER_MSEC);
++		if (amps_ready & 0x2u) {
++			(void)amp_update(amps[1].address, CS35_AMP_GAIN, CS35_AMP_GAIN_ZC | 0x3e0u, CS35_AMP_GAIN_ZC | (gain << 5));
++		}
++		amp_active_mask = 0x2u;                         /* top 0x42 only: the bottom 0x40 stays off */
++		amp_receiver_mode = true;
++		say("route -> %s (gpio67=%d, mask=%#x, top_gain=%u dB)\n", amp_receiver_mode ? "receiver" : "speaker", 1,
++		    amp_active_mask, gain);
++	} else {
++		uint32_t gain = amp_gain_db("dadaspk_gain", CS35_SPK_GAIN_DB);
++
++		hakios_dada_gpio_out(CS35_RCV_GPIO, false);     /* low: the speaker path */
++		delay_for_interval(2, NSEC_PER_MSEC);
++		for (unsigned i = 0; i < sizeof(amps) / sizeof(amps[0]); i++) {
++			if (amps_ready & (1u << i)) {
++				(void)amp_update(amps[i].address, CS35_AMP_GAIN, CS35_AMP_GAIN_ZC | 0x3e0u,
++				    CS35_AMP_GAIN_ZC | (gain << 5));
++			}
++		}
++		amp_active_mask = 0x3u;                         /* bottom 0x40 and top 0x42 */
++		amp_receiver_mode = false;
++		say("route -> %s (gpio67=%d, mask=%#x, top_gain=%u dB)\n", amp_receiver_mode ? "receiver" : "speaker", 0,
++		    amp_active_mask, gain);
++	}
++}
++
+ void hakios_dada_amp_power(bool on);
+ 
+ void
+@@ -210,6 +283,9 @@
+ 
+ 		if (!(amps_ready & (1u << i))) {
+ 			continue;
++		}
++		if (on && !(amp_active_mask & (1u << i))) {
++			continue;       /* not on this route (the earpiece leaves the bottom amplifier off) */
+ 		}
+ 		if (on) {
+ 			(void)(amp_update(a, CS35_ASP_ENABLES1, 1u << 16, 1u << 16) && amp_write(a, CS35_TEST_KEY, 0x55) &&
+--- a/bsd/dev/hakios_dada_audio.c
++++ b/bsd/dev/hakios_dada_audio.c
+@@ -50,6 +50,7 @@
+ extern void (*hakios_adsp_gpr_event)(uint32_t opcode, uint32_t token, const uint32_t *words, uint32_t length);
+ extern bool hakios_dada_amp_setup(void);
+ extern void hakios_dada_amp_power(bool on);
++extern void hakios_dada_amp_set_route(bool receiver);
+ extern void hakios_dada_amp_status(const char *when);
+ 
+ #define APPS_SMMU_PHYS          0x15000000UL
+@@ -104,6 +105,8 @@
+ #define CMD_OFFSET              0xc000          /* out-of-band command payloads (after the periods) */
+ #define IN_FLIGHT               4               /* 80 ms ahead of the DSP */
+ #define RING_FRAMES             (RATE / 2)      /* what iOS has written and the DSP not yet taken: half a second */
++#define RING_PREFILL            (2 * PERIOD_FRAMES)     /* 1920 frames = 40 ms: anti-jitter prefill before playing */
++#define RING_FLUSH_NS           (30ull * NSEC_PER_MSEC) /* a short prompt sound (< 40 ms) waits this long, then flushes */
+ #define QUIET_PERIODS           (5 * RATE / PERIOD_FRAMES)      /* the amplifiers off after 5 s of silence */
+ 
+ static vm_offset_t smmu;
+@@ -595,6 +598,9 @@
+ /* what iOS has written, until the DSP takes it */
+ static int16_t *ring;
+ static uint32_t ring_head, ring_tail;   /* frames, written at head, taken at tail (free running) */
++static bool ring_primed;                /* the ring filled past RING_PREFILL: play continuously */
++static uint64_t ring_last_write;        /* mach_absolute_time() of the latest write into the ring */
++static uint32_t ring_underruns, ring_overflows;
+ static LCK_GRP_DECLARE(daudio_group, "dada audio");
+ static LCK_SPIN_DECLARE(ring_lock, &daudio_group);
+ 
+@@ -604,6 +610,7 @@
+ 	uint32_t taken = 0;
+ 
+ 	lck_spin_lock(&ring_lock);
++	ring_last_write = mach_absolute_time();
+ 	while (taken < count && ring_head - ring_tail < RING_FRAMES) {
+ 		uint32_t at = ring_head % RING_FRAMES;
+ 
+@@ -612,33 +619,131 @@
+ 		ring_head++;
+ 		taken++;
+ 	}
++	if (taken < count) {
++		ring_overflows++;
++	}
+ 	lck_spin_unlock(&ring_lock);
+ 	return taken;
+ }
+ 
+-/* a period from the ring (silence where it runs short): true if it is not silence */
++/* With ring_lock held: nanoseconds since the latest write into the ring. */
++static uint64_t
++ring_since_write_ns(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - ring_last_write, &ns);
++	return ns;
++}
++
++/* The last min(count, 16) frames fade linearly to zero: no click when a stream stops or flushes. */
++static void
++fade_tail(int16_t *frames, uint32_t count)
++{
++	uint32_t n = count < 16 ? count : 16;
++
++	if (n < 2) {
++		if (n == 1) {
++			frames[2 * (count - 1)] = 0;
++			frames[2 * (count - 1) + 1] = 0;
++		}
++		return;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t at = count - n + i;
++		int32_t gain = (int32_t)(n - 1 - i) * 256 / (int32_t)(n - 1);
++
++		frames[2 * at] = (int16_t)((int32_t)frames[2 * at] * gain >> 8);
++		frames[2 * at + 1] = (int16_t)((int32_t)frames[2 * at + 1] * gain >> 8);
++	}
++}
++
++/*
++ * A period from the ring, through the speakers' guard (redwood_guard.c): true if what goes to
++ * the DSP is not silence.
++ *
++ * iOS writes in whatever chunks its audio server mixes; taken straight into 20 ms periods those
++ * chunks shorter than a period leave zeros after them, a buzz at the chunk rate. So the ring is
++ * precharged with 40 ms before anything is played, and a stream that runs short fades out and
++ * waits to be precharged again. A short prompt sound (a key click, less than 40 ms) never reaches
++ * the prefill: 30 ms after its last write the rest is flushed in one go, faded at its end.
++ */
+ static bool
+-fill_period(uint32_t slot)
++fill_period(uint32_t slot, bool muted)
+ {
+ 	volatile int16_t *out = (volatile int16_t *)(buffer + slot * PERIOD_BYTES);
++	int16_t local[PERIOD_FRAMES * CHANNELS];
++	uint32_t avail, n;
+ 	bool loud = false;
+ 
++	memset(local, 0, sizeof(local));
+ 	lck_spin_lock(&ring_lock);
+-	for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
+-		int16_t l = 0, r = 0;
+-
+-		if (ring_tail != ring_head) {
+-			uint32_t at = ring_tail % RING_FRAMES;
+-
+-			l = ring[2 * at];
+-			r = ring[2 * at + 1];
+-			ring_tail++;
+-		}
+-		out[2 * i] = l;
+-		out[2 * i + 1] = r;
+-		loud |= (l > 8 || l < -8 || r > 8 || r < -8);
++	avail = ring_head - ring_tail;
++	if (!ring_primed) {
++		if (avail >= RING_PREFILL) {
++			ring_primed = true;     /* and consume this period below */
++		} else if (avail > 0 && ring_since_write_ns() > RING_FLUSH_NS) {
++			/* a short sound has stopped writing: drain what is left once, fading its end */
++			n = avail < PERIOD_FRAMES ? avail : PERIOD_FRAMES;
++			for (uint32_t i = 0; i < n; i++) {
++				uint32_t at = ring_tail % RING_FRAMES;
++
++				local[2 * i] = ring[2 * at];
++				local[2 * i + 1] = ring[2 * at + 1];
++				ring_tail++;
++			}
++			if (n == avail) {
++				fade_tail(local, n);
++			}
++		}
++		/* else: hold silence until the prefill is there (never split short chunks into zeros) */
++	}
++	if (ring_primed) {
++		if (avail >= PERIOD_FRAMES) {
++			n = PERIOD_FRAMES;
++			for (uint32_t i = 0; i < n; i++) {
++				uint32_t at = ring_tail % RING_FRAMES;
++
++				local[2 * i] = ring[2 * at];
++				local[2 * i + 1] = ring[2 * at + 1];
++				ring_tail++;
++			}
++		} else {
++			/* underrun or the end of the stream: play what is there, fade it, then wait */
++			n = avail;
++			for (uint32_t i = 0; i < n; i++) {
++				uint32_t at = ring_tail % RING_FRAMES;
++
++				local[2 * i] = ring[2 * at];
++				local[2 * i + 1] = ring[2 * at + 1];
++				ring_tail++;
++			}
++			if (n >= 16) {
++				fade_tail(local, n);
++			}
++			ring_primed = false;
++			if (ring_since_write_ns() < RING_FLUSH_NS) {
++				ring_underruns++;
++			}
++		}
+ 	}
+ 	lck_spin_unlock(&ring_lock);
++
++	if (muted) {
++		memset(local, 0, sizeof(local));
++	}
++	/* the guard, on every period (silence too: its filter and its averages go on, redwood_guard.c) */
++	redwood_guard_process(local, PERIOD_FRAMES);
++	for (uint32_t i = 0; i < PERIOD_FRAMES * CHANNELS; i++) {
++		int16_t s = local[i];
++
++		out[i] = s;
++		loud |= (s > 8 || s < -8);
++	}
++	__builtin_arm_dsb(0xf);
++	if (redwood_audio_recording_fed()) {
++		redwood_audio_record_fed(local, PERIOD_FRAMES);
++	}
+ 	return loud;
+ }
+ 
+@@ -669,19 +774,57 @@
+ feeder(void)
+ {
+ 	uint32_t next = 0, quiet = QUIET_PERIODS, reported = 0;
+-	bool amps_on = false;
+-	uint64_t last_report = mach_absolute_time(), now, interval;
++	uint32_t applied_gen = 0, vol_below = 0, vol_gen = 0, applied_vol_gen = 0;
++	unsigned status_prints = 0;
++	bool vol_muted = false, amps_on = false, status_printed = false;
++	uint64_t last_report = mach_absolute_time(), now, interval, status_after, play_since = 0;
+ 
+ 	nanoseconds_to_absolutetime(10ull * NSEC_PER_SEC, &interval);
++	nanoseconds_to_absolutetime(1ull * NSEC_PER_SEC, &status_after);
++	redwood_guard_configure(true, 0);
++	redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+ 	for (;;) {
++		uint32_t cur_below = vol_below, cur_gen = vol_gen;
++		bool cur_muted = vol_muted;
++
++		/* the volume iOS has set (ioctl REDWOOD_AUDIO_SET_VOLUME): the guard reckons its
++		 * limits from how far under the loudest the amplifiers are playing */
++		if (redwood_audio_volume(&cur_below, &cur_muted, &cur_gen)) {
++			vol_below = cur_below;
++			vol_muted = cur_muted;
++			vol_gen = cur_gen;
++		}
++		if (amps_on && vol_gen != applied_vol_gen) {
++			redwood_guard_attenuation(vol_muted ? REDWOOD_GUARD_SILENT : vol_below);
++			applied_vol_gen = vol_gen;
++		}
++		/* the route iOS asks for (ioctl REDWOOD_AUDIO_SET_ROUTE): power down first, so the
++		 * amplifiers' GPIO67 and gain change with no sound in them (no pop, no I2C race) */
++		uint32_t want_route = 0, want_gen = 0;
++
++		if (redwood_audio_route(&want_route, &want_gen) && want_gen != applied_gen) {
++			if (amps_on) {
++				hakios_dada_amp_power(false);
++				amps_on = false;
++				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
++				say("route change: the amplifiers off\n");
++			}
++			hakios_dada_amp_set_route(want_route == REDWOOD_AUDIO_ROUTE_RECEIVER);
++			applied_gen = want_gen;
++		}
+ 		while (sent_count - done_count < IN_FLIGHT) {
+-			bool loud = fill_period(next % SLOTS);
++			bool loud = fill_period(next % SLOTS, vol_muted);
+ 
+ 			quiet = loud ? 0 : quiet + 1;
+ 			if (loud && !amps_on) {
+ 				hakios_dada_amp_power(true);
+ 				amps_on = true;
+-				say("sound: the amplifiers on\n");
++				applied_vol_gen = vol_gen;
++				redwood_guard_attenuation(vol_muted ? REDWOOD_GUARD_SILENT : vol_below);
++				play_since = mach_absolute_time();
++				status_printed = false;
++				say("sound: the amplifiers on (volume -%u.%03u dB%s)\n", vol_below / 8, vol_below % 8 * 125,
++				    vol_muted ? ", muted" : "");
+ 			}
+ 			if (!send_period(next % SLOTS)) {
+ 				say("a period could not be sent: the feeder stops\n");
+@@ -692,12 +835,31 @@
+ 		if (amps_on && quiet >= QUIET_PERIODS) {
+ 			hakios_dada_amp_power(false);
+ 			amps_on = false;
++			redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+ 			say("silence: the amplifiers off\n");
++		}
++		now = mach_absolute_time();
++		/* once a second after each power-on (the first three only): the amplifiers' interrupts and PLL */
++		if (amps_on && !status_printed && status_prints < 3 && now - play_since >= status_after) {
++			status_prints++;
++			status_printed = true;
++			hakios_dada_amp_status("play");
+ 		}
+ 		wait_done(100);
+ 		now = mach_absolute_time();
+ 		if (now - last_report > interval && done_count != reported) {
+-			say("%u periods played (%u refused, last status %#x)\n", done_count, done_bad, last_bad_status);
++			struct redwood_guard_report guard;
++			uint32_t avail, underruns, overflows;
++
++			lck_spin_lock(&ring_lock);
++			avail = ring_head - ring_tail;
++			underruns = ring_underruns;
++			overflows = ring_overflows;
++			lck_spin_unlock(&ring_lock);
++			redwood_guard_take_report(&guard);
++			say("%u periods played (%u refused, last status %#x); ring %u frames, %u underruns, %u overflows; "
++			    "guard peaks in %u out %u, limited %u frames\n", done_count, done_bad, last_bad_status, avail,
++			    underruns, overflows, guard.peak_in, guard.peak_out, guard.limited_frames);
+ 			reported = done_count;
+ 			last_report = now;
+ 		}
+@@ -1110,10 +1272,13 @@
+ mic_swr_up(void)
+ {
+ 	vm_offset_t lpi, tlmm, va;
+-	uint32_t v[5], gain = 10, mode = 3, rate = 0, vol = 20, hw, cfg, chen = 0;
++	uint32_t v[5], gain = 6, mode = 3, rate = 0, vol = 6, hw, cfg, chen = 0;
+ 	uint8_t id[4] = { 0 }, b, scp = 0;
+ 	bool ok, linked = false;
+ 
++	/* a fresh attempt: a failure before does not leave the codec marked broken or half found */
++	swr_broken = false;
++	wcd_dev = 0;
+ 	(void)PE_parse_boot_argn("dadamic_lane", &mic_lane, sizeof(mic_lane));
+ 	(void)PE_parse_boot_argn("dadamic_si", &mic_si, sizeof(mic_si));
+ 	(void)PE_parse_boot_argn("dadamic_mport", &mic_mport, sizeof(mic_mport));
+@@ -1123,6 +1288,7 @@
+ 	(void)PE_parse_boot_argn("dadamic_rate", &rate, sizeof(rate));
+ 	(void)PE_parse_boot_argn("dadamic_vol", &vol, sizeof(vol));
+ 	(void)PE_parse_boot_argn("dadamic_chen", &chen, sizeof(chen));
++	say("mic: ADC1 gain %u (0..20), TX decimator vol %u (dB)\n", gain, vol);
+ 
+ 	/* the DSP's votes and clocks: macros, digital codec, the TX core clock (0x30c, the TX macro's and its SoundWire's) and VA's */
+ 	v[0] = 1;
+@@ -1447,8 +1613,11 @@
+ 		if (!up) {
+ 			up = mic_swr_up();
+ 			if (!up) {
+-				say("mic: the microphone's path did not come up: iOS hears silence\n");
+-				return;
++				/* not fatal: the next open of /dev/redwood-mic tries again (the app may
++				 * close and reopen; the codec may come up on the second attempt) */
++				say("mic: the microphone's path did not come up: trying again\n");
++				delay_for_interval(1000, NSEC_PER_MSEC);
++				continue;
+ 			}
+ 			if (amic != 1) {
+ 				mic_select_amic(amic - 1);

@@ -1,0 +1,83 @@
+# wip34c-apfs kernel source diff (vs pre-wip34c backups in /tmp/wip34c-pre)
+--- a/vfs_conf.c	2026-12-22 18:13:50
++++ b/bsd/vfs/vfs_conf.c	2026-12-25 14:20:33
+@@ -237,7 +237,7 @@
+ 		.vfc_name = "apfs",
+ 		.vfc_typenum = FT_APFS,
+ 		.vfc_refcount = 0,
+-		.vfc_flags = MNT_LOCAL | MNT_RDONLY,
++		.vfc_flags = MNT_LOCAL,
+ 		.vfc_mountroot = apfs_mountroot,
+ 		.vfc_next = NULL,
+ 		.vfc_reserved1 = 0,
+--- a/apfs_vfsops_mount.inc	2026-12-25 14:06:07
++++ bsd/miscfs/apfs/apfs_vfsops_mount.inc	2026-12-25 14:20:34
+@@ -280,6 +280,8 @@
+ 
+ 	(void)PE_parse_boot_argn("apfs_root_c", &c, sizeof(c));
+ 	(void)PE_parse_boot_argn("apfs_root_v", &v, sizeof(v));
++	/* The root (the md0 RAM disk) is never written: keep it read only. */
++	vfs_setflags(mp, MNT_RDONLY);
+ 	return apfs_mount_common(mp, devvp, ctx, c, v);
+ }
+ 
+
+# /tmp/wip34-init/init.c and libmini diff
+--- a/init.c	2026-12-25 14:06:51
++++ b/init.c	2026-12-25 14:20:43
+@@ -1295,6 +1295,7 @@
+ 			done += chunk;
+ 		}
+ 	}
++	ioctl(dfd, 0x20006416UL, NULL);
+ 	fsync(dfd);
+ 	close(dfd);
+ 	close(sfd);
+@@ -1356,16 +1357,19 @@
+ 	static const char *const markers[] = { "/private/var/db/diagnostics/.migrated",
+ 		                               "/private/var/db/diagnostics/timesync/.migrated", "/private/var/db/uuidtext/.migrated" };
+ 	static const char hfs_migrated_marker[] = "/private/var/.redwood_hfs_migrated";
+-	int ok, fd, made = 0, files = 0, hfs_fresh = 0;
++	int ok, fd, made = 0, files = 0, hfs_fresh = 0, apfs_mounted = 0;
+ 	const char *jb;
+ 	struct stat st;
+ 
+ 	printf("\n-- writable filesystem --\n");
+-	var_hfs_active = var_fs_apfs_try_mount(&hfs_fresh);
++	apfs_mounted = var_fs_apfs_try_mount(&hfs_fresh);
++	var_hfs_active = apfs_mounted;
+ 	if (!var_hfs_active) var_hfs_active = var_fs_hfs_try_mount(&hfs_fresh);
+ 	if (var_hfs_active) {
+ 		ok = 1;
+-		check(1, "mount native HFSX+Journal /dev/ufs_hfs on /private/var (var_fs=hfs)");
++		check(1, apfs_mounted ?
++		    "mount native writable APFS /dev/ufs_hfs on /private/var (var_fs=apfs)" :
++		    "mount native HFSX+Journal /dev/ufs_hfs on /private/var (var_fs=hfs)");
+ 		var_hfs_migrated = (!hfs_fresh && (stat(hfs_migrated_marker, &st) == 0 ||
+ 		    stat("/private/var/preferences/SystemConfiguration/preferences.plist", &st) == 0));
+ 		if (var_hfs_migrated) {
+--- a/libmini/mini.c	2026-12-25 13:31:27
++++ b/libmini/mini.c	2026-12-25 14:20:43
+@@ -267,6 +267,12 @@
+ fsync(int fd)
+ {
+ 	return (int)SC(SYS_fsync, fd, 0, 0, 0, 0, 0);
++}
++
++int
++ioctl(int fd, unsigned long request, void *arg)
++{
++	return (int)SC(SYS_ioctl, fd, request, arg, 0, 0, 0);
+ }
+ 
+ ssize_t
+--- a/libmini/mini.h	2026-12-25 13:31:27
++++ b/libmini/mini.h	2026-12-25 14:20:43
+@@ -166,6 +166,7 @@
+ int     setxattr(const char *path, const char *name, const void *value, size_t size, uint32_t position, int options);
+ int     ftruncate(int fd, off_t length);
+ int     fsync(int fd);
++int     ioctl(int fd, unsigned long request, void *arg);
+ ssize_t pread(int fd, void *buf, size_t count, off_t offset);
+ ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset);
+ int     socket(int domain, int type, int protocol);

@@ -1,0 +1,201 @@
+# wip35d-voicememo: torch dylib scoped to FigFlashlight + cameracaptured stderr to console
+# Kernel: UNCHANGED (reused wip35c mach.development.bcm2837 19,740,928 B sha256 15b9e842…)
+# Cmdline: UNCHANGED (656 B sha256 00cfbc40…)
+# Ramdisk: wip35c-ramdisk.apfs (3c91eecc…) -> wip35d-ramdisk.apfs (b716af6a…), 73,199,616 B
+# Only 3 files changed (all other 938 entries byte-identical; manifest 942 lines unchanged):
+#   lib/libredwood_torch.dylib                       (rebuilt arm64e ad-hoc dylib, sha256 1f98778f…)
+#   LaunchDaemons/com.apple.cameracaptured.plist     (StandardErrorPath=/dev/console)
+#   xpc/launchd.plist                                (matching cameracaptured LaunchDaemons entry kept identical)
+
+--- a/libredwood_torch_dylib.c (wip35c, source of the shipped dylib)
++++ b/libredwood_torch_dylib.c (wip35d, built to libredwood_torch.dylib sha256 1f98778f…)
+@@ -16,6 +16,11 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <mach-o/dyld.h>
++#include <mach-o/loader.h>
++#if __has_feature(ptrauth_calls)
++#include <ptrauth.h>
++#endif
+ 
+ static int torch_fd = -1;
+ static int console_fd = -1;
+@@ -238,6 +243,76 @@
+ 		return (id)CFNumberCreate(NULL, kCFNumberFloatType, &current_level);
+ 	}
+ 	return NULL;
++}
++
++/*
++ * The flashlight's stand-in vendor must go to FigFlashlight alone. CMCapture's
++ * capture stack (+[BWFigCaptureDeviceVendor sharedCaptureDeviceVendor], 49 call
++ * sites in 23G90) expects the real vendor (camera present) or nil (no camera):
++ * on this port the original returns nil, and handing the capture session's
++ * FigCaptureSession a fake flashlight vendor makes it call methods the fake
++ * does not have (e.g. -[RedwoodFlashlightVendor unregisterClient:] at
++ * FigCaptureSession teardown, stubbed to 0).  Only the callers inside
++ * FigFlashlight.m (the ten call sites listed below, verified by disassembling
++ * CMCapture 23G90: LC_UUID 3E1D7CB2-F19E-37B5-853E-6D007A218507) receive the
++ * fake; every other caller gets the original return value unchanged.
++ *
++ * Unslid CMCapture (__TEXT vmaddr 0x1ae946000) functions whose call sites of
++ * +[BWFigCaptureDeviceVendor sharedCaptureDeviceVendor] are FigFlashlight's:
++ *   0x1aead35e4-0x1aead47c4  FigFlashlightCreate and its create/teardown helpers
++ *                            (sites 0x1aead3c5c, 0x1aead403c, 0x1aead431c,
++ *                             0x1aead442c, 0x1aead4588, 0x1aead45ac, 0x1aead45d4)
++ *   0x1ae9847c4-0x1ae985038  flashlight_videoDeviceAvailabilityListener
++ *                            (sites 0x1ae984aa4, 0x1ae984c98)
++ *   0x1ae986110-0x1ae9862e4  FigFlashlight device release / takeBackDevice:...
++ *                            (site 0x1ae986180)
++ */
++#define CMCAPTURE_IMAGE_BASE 0x1ae946000UL
++static const struct {
++	uintptr_t lo, hi;
++} flashlight_code[] = {
++	{ 0x1aead35e4UL, 0x1aead47c4UL },
++	{ 0x1ae9847c4UL, 0x1ae985038UL },
++	{ 0x1ae986110UL, 0x1ae9862e4UL },
++};
++
++static bool cmcapture_located;
++static bool cmcapture_found;
++static uintptr_t cmcapture_slide;
++static unsigned non_flashlight_logs;
++
++static void
++locate_cmcapture(void)
++{
++	if (cmcapture_located) return;
++	cmcapture_located = true;
++	uint32_t count = _dyld_image_count();
++	for (uint32_t i = 0; i < count; i++) {
++		const char *name = _dyld_get_image_name(i);
++		if (name == NULL || strstr(name, "/CMCapture.framework/CMCapture") == NULL) continue;
++		const struct mach_header *mh = _dyld_get_image_header(i);
++		if (mh == NULL) continue;
++		cmcapture_slide = (uintptr_t)mh - CMCAPTURE_IMAGE_BASE;
++		cmcapture_found = true;
++		return;
++	}
++}
++
++static bool
++caller_is_fig_flashlight(void *ra, uintptr_t *offset_out)
++{
++	locate_cmcapture();
++	if (!cmcapture_found) return false;
++	uintptr_t a = (uintptr_t)ra;
++#if __has_feature(ptrauth_calls)
++	a = (uintptr_t)ptrauth_strip((void *)a, ptrauth_key_return_address);
++#endif
++	uintptr_t unslid = a - cmcapture_slide;
++	if (offset_out != NULL) *offset_out = unslid;
++	for (size_t i = 0; i < sizeof(flashlight_code) / sizeof(flashlight_code[0]); i++) {
++		if (unslid >= flashlight_code[i].lo && unslid < flashlight_code[i].hi) return true;
++	}
++	return false;
+ }
+ 
+ static id
+@@ -255,20 +330,54 @@
+ static id
+ hook_shared_vendor(id self, SEL _cmd)
+ {
++	void *ra = __builtin_return_address(0);
+ 	id v = orig_shared_vendor ? ((id (*)(id, SEL))orig_shared_vendor)(self, _cmd) : NULL;
+ 	if (v != NULL) return v;
+-	return get_flashlight_vendor();
++	uintptr_t off = 0;
++	if (caller_is_fig_flashlight(ra, &off)) {
++		return get_flashlight_vendor();
++	}
++	if (non_flashlight_logs < 32) {
++		non_flashlight_logs++;
++		if (off != 0) {
++			say("redwood-torch: sharedCaptureDeviceVendor from CMCapture+%#lx -> nil (not FigFlashlight)\n",
++			    (unsigned long)(off - CMCAPTURE_IMAGE_BASE));
++		} else {
++			say("redwood-torch: sharedCaptureDeviceVendor from outside CMCapture -> nil\n");
++		}
++	}
++	return NULL;
+ }
+ 
+ static id
+ hook_shared_vendor_with_func(id self, SEL _cmd, void *fn)
+ {
++	void *ra = __builtin_return_address(0);
+ 	id v = orig_shared_vendor_with_func ?
+ 	    ((id (*)(id, SEL, void *))orig_shared_vendor_with_func)(self, _cmd, fn) : NULL;
+ 	if (v != NULL) return v;
+-	return get_flashlight_vendor();
++	uintptr_t off = 0;
++	if (caller_is_fig_flashlight(ra, &off)) {
++		return get_flashlight_vendor();
++	}
++	if (non_flashlight_logs < 32) {
++		non_flashlight_logs++;
++		if (off != 0) {
++			say("redwood-torch: sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction from CMCapture+%#lx -> nil (not FigFlashlight)\n",
++			    (unsigned long)(off - CMCAPTURE_IMAGE_BASE));
++		} else {
++			say("redwood-torch: sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction from outside CMCapture -> nil\n");
++		}
++	}
++	return NULL;
+ }
+ 
++static int
++fl_active_client_priority(__unused id self, __unused SEL _cmd)
++{
++	return 0;
++}
++
+ static void
+ attach_safe_resolver(Class cls)
+ {
+@@ -309,6 +418,9 @@
+ 		    sel_registerName("takeBackDevice:forClient:informClientWhenDeviceAvailableAgain:prefersDeviceInvalidatedImmediately:"),
+ 		    (IMP)fl_take_back_ios26, "v@:@iBB");
+ 		class_addMethod(vendor_cls,
++		    sel_registerName("activeClientPriority"),
++		    (IMP)fl_active_client_priority, "i@:");
++		class_addMethod(vendor_cls,
+ 		    sel_registerName("activeDeviceEquals:"),
+ 		    (IMP)fl_active_equals, "B@:@");
+ 		class_addMethod(vendor_cls,
+
+# ---- LaunchDaemons/com.apple.cameracaptured.plist (plistlib FMT_XML view) ----
+# Before (wip35c): no StandardErrorPath (cameracaptured stderr went to /dev/null by launchd).
+# After  (wip35d): "StandardErrorPath" => "/dev/console" (XML shows the added key; on-disk plist is binary).
+
+--- a/LaunchDaemons/com.apple.cameracaptured.plist
++++ b/LaunchDaemons/com.apple.cameracaptured.plist
+@@ -25,6 +25,8 @@
+ 	<key>PublishesEvents</key>
+ 	<array>
+ 		<string>com.apple.cmio.registerassistantservice.system-extensions.matching</string>
+ 	</array>
++	<key>StandardErrorPath</key>
++	<string>/dev/console</string>
+ 	<key>ThrottleInterval</key>
+ 	<integer>5</integer>
+ 	<key>UserName</key>
+ 	<string>mobile</string>
+
+# ---- xpc/launchd.plist ----
+# The LaunchDaemons["/System/Library/LaunchDaemons/com.apple.cameracaptured.plist"] dictionary is
+# rewritten from the same plist object (kept identical to the file, verified by build script):
+#   + StandardErrorPath = "/dev/console"
+# LaunchDaemons count 571, AppExtensions 733, LaunchDaemons dir 539 files unchanged.
+
+# ---- libredwood_torch.dylib ----
+# Built: xcrun --sdk iPhoneOS26.0.sdk clang -arch arm64e -miphoneos-version-min=16.0 -dynamiclib -O2 \
+#        -install_name /redwood/lib/libredwood_torch.dylib -framework CoreFoundation redwood_torch_dylib.c
+# Signed: codesign --force --sign - --timestamp=none
+# 88,304 B, arm64e, LC_UUID 69729625-DFC0-3C3C-B9AC-6E671051CBDF, sha256 1f98778f14850e38a5cfeea492f94b110fd455c09d4d32398a1afe754edf879f
+# Behavior: fake RedwoodFlashlightVendor returned ONLY to CMCapture FigFlashlight callers
+#   (unslid ranges 0x1aead35e4-0x1aead47c4, 0x1ae9847c4-0x1ae985038, 0x1ae986110-0x1ae9862e4);
+#   all other callers (e.g. FigCaptureSession / FigCaptureSourceBackingsProvider) get the original nil.
+# Also implements -[RedwoodFlashlightVendor activeClientPriority] -> 0 (FigFlashlight availability listener).

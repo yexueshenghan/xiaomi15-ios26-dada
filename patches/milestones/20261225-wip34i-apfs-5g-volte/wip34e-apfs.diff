@@ -1,0 +1,54 @@
+# wip34e-apfs diff — strip bogus rd=md0 from kern.bootargs when rootdev= is present
+# base: /tmp/wip34e-pre/kern_sysctl.c (sha256 e9afd60d06752d2eaa7fada1316f293c342c3666f54d3c7e94d82d5ab55c851a)
+# modified: <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/bsd/kern/kern_sysctl.c
+# kernel: mach.development.bcm2837 19724408 B sha256 022f643cdf9cb9a2e7d266d5fc8026511f50928dbacb9e9a7af1529bb386977a
+# payload: scratch/wip26-work/wip34e-apfs.bin 92924792 B sha256 5539339c1dc8d9416ecbb4ba71be35b6c73c95215bb777c4805b79165de62f38
+# ramdisk: mac-kit-bb-pref/out/ramdisk-k90stack-pref-wip34d-apfs.apfs 73199616 B sha256 e870c8e66fb897869445c04bc4e8c3bc58e642492e6ffcdae9ea535f53c9f2d0
+# cmdline: 656 B (identical to wip34d-apfs.bin), sha256 00cfbc4043afe0ec8a4bc998752f1a040c63527b1d9009fa7aa9bb1a5c1eddc5
+
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2361,6 +2361,43 @@
+ 	char buf[BOOT_LINE_LENGTH];
+ 
+ 	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
++	/*
++	 * The k90stack boot shim prepends "rd=md0" to the boot arguments, while
++	 * the root ramdisk is delivered as a payload entry selected through
++	 * rootdev=md0.  launchd reads kern.bootargs and treats rd=md0 as a
++	 * request to enter the restore environment, skipping the normal boot
++	 * tasks; drop that redundant token when rootdev= is already present.
++	 */
++	if (strnstr(buf, "rootdev=", BOOT_LINE_LENGTH) != NULL) {
++		static const char rd_arg[] = "rd=md0";
++		const size_t rd_len = sizeof(rd_arg) - 1;
++		char *p = buf;
++
++		while ((p = strnstr(p, rd_arg, strlen(p))) != NULL) {
++			boolean_t at_start = (p == buf);
++			boolean_t at_end = (p[rd_len] == '\0');
++
++			if ((at_start || p[-1] == ' ') &&
++			    (at_end || p[rd_len] == ' ')) {
++				if (at_end) {
++					/* "rd=md0" or " rd=md0": drop it and the separator */
++					if (at_start) {
++						buf[0] = '\0';
++					} else {
++						p[-1] = '\0';
++					}
++				} else if (at_start) {
++					/* "rd=md0 rest" -> "rest" */
++					memmove(buf, p + rd_len + 1, strlen(p + rd_len + 1) + 1);
++				} else {
++					/* "prev rd=md0 rest" -> "prev rest" */
++					memmove(p, p + rd_len + 1, strlen(p + rd_len + 1) + 1);
++				}
++				break;
++			}
++			p += rd_len;
++		}
++	}
+ 	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
+ 	return error;
+ }

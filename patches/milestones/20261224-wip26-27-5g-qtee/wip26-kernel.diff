@@ -1,0 +1,108 @@
+--- /tmp/wip26-pre/bsd/dev/hakios_bb_qmux.c	2026-12-22 21:06:33
++++ bsd/dev/hakios_bb_qmux.c	2026-12-24 12:13:49
+@@ -24,6 +24,10 @@
+ #ifdef KERNEL
+ #include <libkern/libkern.h>
+ #include <sys/sysctl.h>
++#include <sys/proc.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
++extern void loader_log_line(const char *line);
+ #else
+ #include <stdio.h>
+ #endif
+@@ -2739,6 +2743,69 @@
+     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+     0, 0, sysctl_nx789j_bb_radio_stats, "A",
+     "SM8750 NX789J passive zero-PII UIM/NAS RAT and signal telemetry");
++
++/*
++ * kern.annibale.say compat: a line any process writes here goes into the loader log
++ * (oem log) as "say PID NAME: TEXT". The kern.annibale node is registered by
++ * bsd/dev/annibale/hakios_k90_bridge.c; this attaches the K90 libannibale-bb.dylib
++ * logging sysctl to it. At most 200 lines a second are printed; the rest are counted.
++ */
++#define ANNIBALE_SAY_PER_SECOND  200
++#define ANNIBALE_SAY_MAX         511U
++
++static int
++sysctl_annibale_say SYSCTL_HANDLER_ARGS
++{
++	static uint64_t window;
++	static uint32_t said, dropped;
++	char text[ANNIBALE_SAY_MAX + 1];
++	char name[32];
++	size_t length = req->newlen < ANNIBALE_SAY_MAX ? (size_t)req->newlen : ANNIBALE_SAY_MAX;
++	uint64_t now = mach_absolute_time(), second;
++	int error;
++
++	(void)oidp;
++	(void)arg1;
++	(void)arg2;
++	if (req->newptr == USER_ADDR_NULL) {
++		return 0;
++	}
++	error = SYSCTL_IN(req, text, length);
++	if (error != 0) {
++		return error;
++	}
++	text[length] = '\0';
++	while (length > 0 && (text[length - 1] == '\n' || text[length - 1] == '\0')) {
++		text[--length] = '\0';
++	}
++	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
++	if (now - window >= second) {
++		if (dropped != 0U) {
++			char note[96];
++			snprintf(note, sizeof(note), "say: %u lines over %u a second not printed\n",
++			    dropped, ANNIBALE_SAY_PER_SECOND);
++			loader_log_line(note);
++		}
++		window = now;
++		said = dropped = 0U;
++	}
++	if (++said > ANNIBALE_SAY_PER_SECOND) {
++		dropped++;
++		return 0;
++	}
++	proc_selfname(name, sizeof(name));
++	{
++		char line[ANNIBALE_SAY_MAX + 80];
++		snprintf(line, sizeof(line), "say %d %s: %s\n", proc_selfpid(), name, text);
++		loader_log_line(line);
++	}
++	return 0;
++}
++
++SYSCTL_DECL(_kern_annibale);
++SYSCTL_PROC(_kern_annibale, OID_AUTO, say,
++    CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_annibale_say, "A", "a line for the kernel log, from any process");
+ #endif
+ 
+ static void
+@@ -3399,7 +3466,9 @@
+ 	uint8_t tlvs[128];
+ 	uint32_t w = 0U;
+ 	uint8_t activated = 0U;     /* bsp::ActivationState::kActivated */
+-	uint8_t provisioned = 2U;   /* kProvisioned / kCardProvisionedStateProvisioned */
++	uint8_t provisioned = 2U;   /* TLV 0x4f: kProvisioned (unchanged) */
++	uint8_t card_provisioned = 3U; /* TLV 0x50/0x51 wire value 3 -> kCardProvisionedStateProvisioned (23G90) */
++	uint8_t activation_result = 0U; /* TLV 0x52: activation result 0 */
+ 	uint8_t yes = 1U;           /* DsdsAllowed / NrAllowed / SlotIsAccepted */
+ 	uint8_t no = 0U;            /* SlotIsEmbedded / SlotIsBootstrap */
+ 
+@@ -3408,10 +3477,11 @@
+ 	}
+ 	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x01U, &activated, 1U);
+ 	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x4FU, &provisioned, 1U);
+-	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x50U, &provisioned, 1U);
++	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x50U, &card_provisioned, 1U);
+ 	if (((q->iccid_valid_mask | q->imsi_valid_mask) & 0x02U) != 0U) {
+-		w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x51U, &provisioned, 1U);
++		w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x51U, &card_provisioned, 1U);
+ 	}
++	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x52U, &activation_result, 1U);
+ 	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x53U, &yes, 1U);
+ 	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x54U, &yes, 1U);
+ 	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x56U, &yes, 1U);

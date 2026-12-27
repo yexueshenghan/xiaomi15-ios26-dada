@@ -1,0 +1,912 @@
+--- /tmp/wip21-pre/redwood_adsp.c	2026-12-23 16:31:59
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/bsd/dev/redwood_adsp.c	2026-12-23 16:35:01
+@@ -4864,7 +4864,7 @@
+ 			XM_CHG_HVDCP3P5 = 8, XM_CHG_TYPEC = 9, XM_CHG_PD = 10, XM_CHG_PD_VERIFY = 11,
+ 			XM_CHG_PPS = 12, XM_CHG_DEFAULT = 13, XM_CHG_ACA = 14, XM_CHG_OCP = 15
+ 		};
+-		uint32_t chg_enabled = 1, pd9v_enable = 1;
++		uint32_t chg_enabled = 1, pd9v_enable = 0;
+ 		bool pd_9v_requested = false, qc_9v_requested = false, pd_9v_blocked = false;
+ 		bool applied_set = false, pdo_logged = false;
+ 		uint32_t pdo5_ma = 0, pdo9_mv = 0, pdo9_ma = 0;
+--- /tmp/wip21-pre/redwood_ufshc.h	2026-12-23 16:31:59
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/bsd/dev/redwood_ufshc.h	2026-12-23 16:35:03
+@@ -26,7 +26,13 @@
+ int ufshc_switch_out(const char *why);
+ bool ufshc_list_in(void);
+ int ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
++#define UFSHC_MAX_WRITE_EXTENTS 1024u
++struct ufshc_extent {
++	uint64_t first_lba;
++	uint64_t blocks;
++};
+ void ufshc_set_write_window(uint8_t lun, uint64_t first_lba, uint64_t blocks);
++bool ufshc_set_write_extents(uint8_t lun, const struct ufshc_extent *exts, uint32_t count);
+ int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
+ int ufshc_sync(uint8_t lun);
+ uint32_t ufshc_slot_buffer_bytes(void);
+--- /tmp/wip21-pre/redwood_ufshc.c	2026-12-23 16:31:59
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/bsd/dev/redwood_ufshc.c	2026-12-23 16:35:21
+@@ -339,20 +339,51 @@
+ #define UFSHC_VAR_FIRST_LBA 53659648ULL
+ #define UFSHC_VAR_BLOCKS    10382120ULL
+ static bool hc_write_enabled;
+-static uint64_t hc_write_first, hc_write_blocks;
++static struct ufshc_extent hc_write_extents[UFSHC_MAX_WRITE_EXTENTS];
++static uint32_t hc_write_extent_count;
+ 
+ void
+ ufshc_set_write_window(uint8_t lun, uint64_t first_lba, uint64_t blocks)
+ {
+ 	if (lun == UFSHC_VAR_LUN && first_lba == UFSHC_VAR_FIRST_LBA && blocks == UFSHC_VAR_BLOCKS) {
+-		hc_write_first = first_lba;
+-		hc_write_blocks = blocks;
++		hc_write_extents[0].first_lba = first_lba;
++		hc_write_extents[0].blocks = blocks;
++		hc_write_extent_count = 1;
+ 		hc_write_enabled = true;
+ 		hc_say("ufs: native: hardware write window locked to LUN %u LBA %llu..%llu (%llu MiB)\n",
+ 		    lun, first_lba, first_lba + blocks - 1, (blocks * BLOCK) >> 20);
+ 	}
+ }
+ 
++bool
++ufshc_set_write_extents(uint8_t lun, const struct ufshc_extent *exts, uint32_t count)
++{
++	uint64_t total_blocks = 0, max_end = 0;
++
++	if (lun != UFSHC_VAR_LUN || exts == NULL || count == 0 || count > UFSHC_MAX_WRITE_EXTENTS) {
++		return false;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		uint64_t first = exts[i].first_lba, blocks = exts[i].blocks, end = first + blocks;
++
++		if (blocks == 0 || end <= first || end > 0xffffffffULL) {
++			return false;
++		}
++		total_blocks += blocks;
++		if (end > max_end) {
++			max_end = end;
++		}
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		hc_write_extents[i] = exts[i];
++	}
++	hc_write_extent_count = count;
++	hc_write_enabled = true;
++	hc_say("ufs: native: hardware write whitelist locked to LUN %u: %u extents, %llu MiB, LBA %llu..%llu\n",
++	    lun, count, (total_blocks * BLOCK) >> 20, exts[0].first_lba, max_end - 1);
++	return true;
++}
++
+ static const char *
+ hc_write_refusal(const uint8_t *upiu, uint32_t dw0)
+ {
+@@ -377,7 +408,7 @@
+ 	if (hakios_bb_efs_gate_check(&gate_target, HAKIOS_UFS_OP_WRITE, "redwood_ufshc:write") != 0) {
+ 		return "EFS write gate refused";
+ 	}
+-	if (!hc_write_enabled || hc_write_blocks == 0) {
++	if (!hc_write_enabled || hc_write_extent_count == 0) {
+ 		return "write window not armed";
+ 	}
+ 	if (dd != UTRD_DD_OUT || (dw0 & UTRD_CT_MASK) != UTRD_CT_UFS) {
+@@ -392,9 +423,21 @@
+ 	if (blocks == 0 || expected != blocks * BLOCK) {
+ 		return "bad write length";
+ 	}
+-	if (lba < hc_write_first || lba > hc_write_first + hc_write_blocks ||
+-	    blocks > (hc_write_first + hc_write_blocks) - lba) {
+-		return "write LBA outside var partition window";
++	{
++		bool allowed = false;
++
++		for (uint32_t i = 0; i < hc_write_extent_count; i++) {
++			const struct ufshc_extent *e = &hc_write_extents[i];
++
++			if (lba >= e->first_lba && lba <= e->first_lba + e->blocks &&
++			    blocks <= (e->first_lba + e->blocks) - lba) {
++				allowed = true;
++				break;
++			}
++		}
++		if (!allowed) {
++			return "write LBA outside allowed extents";
++		}
+ 	}
+ 	return NULL;
+ }
+@@ -420,7 +463,7 @@
+ 	if (hakios_bb_efs_gate_check(&gate_target, HAKIOS_UFS_OP_FLUSH, "redwood_ufshc:sync") != 0) {
+ 		return "EFS sync gate refused";
+ 	}
+-	if (!hc_write_enabled || hc_write_blocks == 0) {
++	if (!hc_write_enabled || hc_write_extent_count == 0) {
+ 		return "write window not armed";
+ 	}
+ 	if (dd != UTRD_DD_NONE || (dw0 & UTRD_CT_MASK) != UTRD_CT_UFS) {
+--- /tmp/wip21-pre/redwood_ufs.c	2026-12-23 16:31:59
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/bsd/dev/redwood_ufs.c	2026-12-23 16:38:48
+@@ -67,6 +67,7 @@
+ #define BLOCK_MAX_PARTS    160
+ #define BLOCK_MAX_UNITS    16
+ #define BLOCK_PART_GPT_CRC 2u
++#define BLOCK_PART_DSU     2u                          /* the DSU image: blocks mapped through its extents, read only */
+ #define BLOCK_PART_UNIT    1u                          /* a whole logical unit, not a partition */
+ #define BLOCK_OP_READ      0u
+ #define BLOCK_OP_WRITE     1u
+@@ -92,6 +93,19 @@
+ #define UFS_HFS_BYTES      (UFS_HFS_BLOCKS * 4096ULL)
+ #define UFS_HFS_ABS_FIRST  (UFS_DARWIN_FIRST + UFS_HFS_REL_FIRST)
+ 
++/* The DSU image's tail (logical 12 GiB on) as the native HFSX /private/var */
++#define UFS_DSU_MAX_EXTENTS 1024u
++#define UFS_DSU_HFS_OFFSET  (12ULL << 30)
++#define UFS_DSU_MIN_BYTES   (16ULL << 30)
++#define LP_GEOMETRY_MAGIC   0x616c4467u
++#define LP_HEADER_MAGIC     0x414c5030u
++
++struct ufs_dsu_ext {
++	uint64_t log_off;
++	uint64_t phys_off;
++	uint64_t len;
++};
++
+ struct loader_block_part {
+ 	char name[36];
+ 	uint32_t block_size;
+@@ -257,6 +271,17 @@
+ static volatile bool ufs_native_on;
+ static uint64_t ufs_native_fallbacks, ufs_mailbox_refused;
+ 
++/* The loader's "dsu" partition, read natively through the extents of system_gsi on userdata */
++static int ufs_dsu_part = -1;
++static bool ufs_dsu_native_ready;
++static struct ufs_dsu_ext ufs_dsu_exts[UFS_DSU_MAX_EXTENTS];
++static uint32_t ufs_dsu_ext_count;
++static uint64_t ufs_dsu_bytes;
++static struct ufs_dsu_ext ufs_dsu_hfs_exts[UFS_DSU_MAX_EXTENTS];
++static uint32_t ufs_dsu_hfs_ext_count;
++static bool ufs_hfs_dsu_mode;
++static uint64_t ufs_hfs_bytes;
++
+ static LCK_GRP_DECLARE(ufs_lck_grp, "redwood-ufs");
+ static LCK_MTX_DECLARE(ufs_lock, &ufs_lck_grp);
+ /* One writer at a time; never held while the mailbox is, nor while user memory is touched. */
+@@ -630,12 +655,61 @@
+ 	}
+ 	lck_mtx_unlock(&ufs_lock);
+ 	return error;
++}
++
++/*
++ * Native I/O over a list of extents: [offset, offset + len) of the logical image, split at extent
++ * boundaries so that a single ufshc_read/ufshc_write never crosses one.
++ */
++static int
++ufs_dsu_extent_io(const struct ufs_dsu_ext *exts, uint32_t count, uint64_t total,
++    uint64_t offset, uint8_t *buf, uint64_t len, bool is_write)
++{
++	uint64_t end;
++
++	if (len == 0) {
++		return 0;
++	}
++	if (offset > total || len > total - offset) {
++		return EINVAL;
++	}
++	end = offset + len;
++	for (uint32_t i = 0; i < count && offset < end; i++) {
++		const struct ufs_dsu_ext *e = &exts[i];
++		uint64_t e_end = e->log_off + e->len;
++		uint64_t start, stop, piece;
++		int error;
++
++		if (e_end <= offset) {
++			continue;
++		}
++		if (e->log_off >= end) {
++			break;
++		}
++		start = offset > e->log_off ? offset : e->log_off;
++		stop = end < e_end ? end : e_end;
++		piece = stop - start;
++		if (is_write) {
++			error = ufshc_write(0, e->phys_off + (start - e->log_off), buf, piece);
++		} else {
++			error = ufshc_read(0, e->phys_off + (start - e->log_off), buf, piece);
++		}
++		if (error != 0) {
++			return error;
++		}
++		buf += piece;
++		offset += piece;
++	}
++	return offset == end ? 0 : EINVAL;
+ }
+ 
+ /* The same, through this kernel's own driver: the partition's unit, from where it begins there */
+ static int
+ ufs_read_native(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+ {
++	if (ufs_dsu_native_ready && (int)part == ufs_dsu_part) {
++		return ufs_dsu_extent_io(ufs_dsu_exts, ufs_dsu_ext_count, ufs_dsu_bytes, offset, dst, len, false);
++	}
+ 	if (part >= ufs_parts || ufs_lun[part] == 0xff) {
+ 		return ENXIO;
+ 	}
+@@ -671,9 +745,12 @@
+ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+ {
+ 	if (ufs_native_only) {
+-		return ufs_native_on && ufs_lun[part] != 0xff ? ufs_read_native(part, offset, dst, len) : EIO;
++		return ufs_native_on && part < ufs_parts &&
++		    (ufs_lun[part] != 0xff || (ufs_dsu_native_ready && (int)part == ufs_dsu_part)) ?
++		    ufs_read_native(part, offset, dst, len) : EIO;
+ 	}
+-	if (ufs_native_on && ufs_lun[part] != 0xff) {
++	if (ufs_native_on && part < ufs_parts &&
++	    (ufs_lun[part] != 0xff || (ufs_dsu_native_ready && (int)part == ufs_dsu_part))) {
+ 		int error = ufs_read_native(part, offset, dst, len);
+ 
+ 		if (error == 0) {
+@@ -764,13 +841,13 @@
+ 	lck_mtx_unlock(&ufs_write_mtx);
+ }
+ 
+-/* ---- bounded 21.60 GiB HFSX block+char device (/dev/ufs_hfs, /dev/rufs_hfs) ---- */
++/* ---- bounded HFSX block+char device (/dev/ufs_hfs, /dev/rufs_hfs) ---- */
+ 
+ static bool
+ ufs_hfs_span_ok(uint64_t offset, uint64_t len)
+ {
+ 	return len != 0 && (offset % 4096ULL) == 0 && (len % 4096ULL) == 0 &&
+-	       offset < UFS_HFS_BYTES && len <= UFS_HFS_BYTES - offset;
++	       ufs_hfs_bytes != 0 && offset < ufs_hfs_bytes && len <= ufs_hfs_bytes - offset;
+ }
+ 
+ static int
+@@ -778,16 +855,21 @@
+ {
+ 	int error;
+ 
+-	if (!ufs_ready || !ufs_hfs_ready || ufs_write_part < 0) {
++	if (!ufs_ready || !ufs_hfs_ready || (!ufs_hfs_dsu_mode && ufs_write_part < 0)) {
+ 		return ENXIO;
+ 	}
+-	if (offset > UFS_HFS_BYTES || len > UFS_HFS_BYTES - offset) {
++	if (offset > ufs_hfs_bytes || len > ufs_hfs_bytes - offset) {
+ 		return EINVAL;
+ 	}
+ 	if (len == 0) {
+ 		return 0;
+ 	}
+-	error = ufs_read((uint32_t)ufs_write_part, UFS_HFS_OFFSET + offset, dst, len);
++	if (ufs_hfs_dsu_mode) {
++		error = ufs_dsu_extent_io(ufs_dsu_hfs_exts, ufs_dsu_hfs_ext_count, ufs_hfs_bytes,
++		    offset, dst, len, false);
++	} else {
++		error = ufs_read((uint32_t)ufs_write_part, UFS_HFS_OFFSET + offset, dst, len);
++	}
+ 	if (error == 0) {
+ 		os_atomic_inc(&ufs_hfs_reads, relaxed);
+ 		os_atomic_add(&ufs_hfs_read_bytes, len, relaxed);
+@@ -802,7 +884,7 @@
+ {
+ 	int error;
+ 
+-	if (!ufs_ready || !ufs_hfs_ready || ufs_write_part < 0) {
++	if (!ufs_ready || !ufs_hfs_ready || (!ufs_hfs_dsu_mode && ufs_write_part < 0)) {
+ 		return ENXIO;
+ 	}
+ 	if (len == 0 || (offset % 4096ULL) != 0 || (len % 4096ULL) != 0) {
+@@ -812,11 +894,16 @@
+ 		os_atomic_inc(&ufs_write_refused, relaxed);
+ 		return EROFS;
+ 	}
+-	if (!ufs_native_on || ufs_lun[ufs_write_part] != 0) {
++	if (!ufs_native_on || (!ufs_hfs_dsu_mode && ufs_lun[ufs_write_part] != 0)) {
+ 		os_atomic_inc(&ufs_hfs_errors, relaxed);
+ 		return EROFS;
+ 	}
+-	error = ufshc_write(0, UFS_HFS_ABS_FIRST * 4096ULL + offset, src, len);
++	if (ufs_hfs_dsu_mode) {
++		error = ufs_dsu_extent_io(ufs_dsu_hfs_exts, ufs_dsu_hfs_ext_count, ufs_hfs_bytes,
++		    offset, (uint8_t *)src, len, true);
++	} else {
++		error = ufshc_write(0, UFS_HFS_ABS_FIRST * 4096ULL + offset, src, len);
++	}
+ 	if (error == 0) {
+ 		os_atomic_inc(&ufs_hfs_writes, relaxed);
+ 		os_atomic_add(&ufs_hfs_write_bytes, len, relaxed);
+@@ -831,7 +918,7 @@
+ {
+ 	int error;
+ 
+-	if (!ufs_ready || !ufs_hfs_ready || ufs_write_part < 0) {
++	if (!ufs_ready || !ufs_hfs_ready || (!ufs_hfs_dsu_mode && ufs_write_part < 0)) {
+ 		return ENXIO;
+ 	}
+ 	if (!ufs_native_on) {
+@@ -952,7 +1039,7 @@
+ 			buf_biodone(bp);
+ 			return;
+ 		}
+-		if (buf_blkno(bp) < 0 || blk > UFS_HFS_BYTES / ufs_hfs_bsize) {
++		if (buf_blkno(bp) < 0 || blk > ufs_hfs_bytes / ufs_hfs_bsize) {
+ 			buf_seterror(bp, (buf_flags(bp) & B_READ) ? EINVAL : EROFS);
+ 			buf_setresid(bp, buf_count(bp));
+ 			buf_biodone(bp);
+@@ -961,20 +1048,20 @@
+ 		offset = blk * ufs_hfs_bsize;
+ 		len = buf_count(bp);
+ 		if (buf_flags(bp) & B_READ) {
+-			if (offset >= UFS_HFS_BYTES) {
+-				buf_seterror(bp, offset == UFS_HFS_BYTES ? 0 : EINVAL);
++			if (offset >= ufs_hfs_bytes) {
++				buf_seterror(bp, offset == ufs_hfs_bytes ? 0 : EINVAL);
+ 				buf_setresid(bp, buf_count(bp));
+ 				buf_biodone(bp);
+ 				return;
+ 			}
+-			if (len > UFS_HFS_BYTES - offset) {
+-				len = UFS_HFS_BYTES - offset;
++			if (len > ufs_hfs_bytes - offset) {
++				len = ufs_hfs_bytes - offset;
+ 			}
+ 			error = ufs_strategy_io(bp, part, true, true, offset, len);
+ 		} else {
+ 			if (len == 0 || (offset % 4096ULL) != 0 || (len % 4096ULL) != 0) {
+ 				error = EINVAL;
+-			} else if (offset >= UFS_HFS_BYTES || len > UFS_HFS_BYTES - offset) {
++			} else if (offset >= ufs_hfs_bytes || len > ufs_hfs_bytes - offset) {
+ 				os_atomic_inc(&ufs_write_refused, relaxed);
+ 				error = EROFS;
+ 			} else {
+@@ -1051,7 +1138,7 @@
+ 			*(uint32_t *)data = 4096;
+ 			return 0;
+ 		case DKIOCGETBLOCKCOUNT:
+-			*(uint64_t *)data = UFS_HFS_BYTES / ufs_hfs_bsize;
++			*(uint64_t *)data = ufs_hfs_bytes / ufs_hfs_bsize;
+ 			return 0;
+ 		case DKIOCISWRITABLE:
+ 			*(uint32_t *)data = ufs_hfs_ready ? 1u : 0u;
+@@ -1147,7 +1234,7 @@
+ 		if (!ufs_hfs_ready) {
+ 			return ENXIO;
+ 		}
+-		size = UFS_HFS_BYTES;
++		size = ufs_hfs_bytes;
+ 	} else if (part < ufs_parts) {
+ 		size = ufs_part_bytes(part);
+ 	} else {
+@@ -1481,6 +1568,362 @@
+ 		}
+ 	}
+ 	return BLOCK_MAX_PARTS;
++}
++
++/* ---- the loader's DSU image: native extents of system_gsi, and its 52 GiB tail as HFSX ---- */
++
++struct ufs_dsu_lp_ext {
++	uint64_t sector;
++	uint64_t count;
++};
++
++static struct ufs_dsu_lp_ext ufs_dsu_lp[UFS_DSU_MAX_EXTENTS];      /* the first valid copy */
++static struct ufs_dsu_lp_ext ufs_dsu_lp_tmp[UFS_DSU_MAX_EXTENTS];  /* the copy being parsed */
++
++/* The extents of system_gsi from one lp_metadata found at p (geometry first); the loader's dsu_parse. */
++static bool
++ufs_dsu_parse(const uint8_t *p, uint64_t room, uint64_t userdata_sectors,
++    uint32_t *out_count, uint64_t *out_bytes)
++{
++	const uint8_t *h = p + 4096;
++	uint32_t header_size, tables_size, po, pn, ps, eo, en, es;
++	const uint8_t *t;
++
++	if (room < 4096 + 256 || *(const uint32_t *)h != LP_HEADER_MAGIC) {
++		return false;
++	}
++	header_size = *(const uint32_t *)(h + 8);
++	tables_size = *(const uint32_t *)(h + 44);
++	if (header_size < 128 || header_size > 256 || tables_size > room - 4096 - header_size) {
++		return false;
++	}
++	t = h + header_size;
++	po = *(const uint32_t *)(h + 80), pn = *(const uint32_t *)(h + 84), ps = *(const uint32_t *)(h + 88);
++	eo = *(const uint32_t *)(h + 92), en = *(const uint32_t *)(h + 96), es = *(const uint32_t *)(h + 100);
++	if (ps < 52 || es < 24 || (uint64_t)po + (uint64_t)pn * ps > tables_size ||
++	    (uint64_t)eo + (uint64_t)en * es > tables_size) {
++		return false;
++	}
++	for (uint32_t i = 0; i < pn; i++) {
++		const uint8_t *e = t + po + (uint64_t)i * ps;
++		static const char want[] = "system_gsi";
++		uint32_t first, n;
++		uint64_t bytes = 0;
++		unsigned k = 0;
++
++		while (k < sizeof(want) && e[k] == (uint8_t)want[k]) {
++			k++;
++		}
++		if (k != sizeof(want)) {
++			continue;
++		}
++		first = *(const uint32_t *)(e + 40);
++		n = *(const uint32_t *)(e + 44);
++		if (n == 0 || n > UFS_DSU_MAX_EXTENTS || (uint64_t)first + n > en) {
++			return false;
++		}
++		for (uint32_t x = 0; x < n; x++) {
++			const uint8_t *ex = t + eo + (uint64_t)(first + x) * es;
++			uint64_t count, sector;
++			uint32_t target_type;
++
++			memcpy(&count, ex, sizeof(count));
++			memcpy(&target_type, ex + 8, sizeof(target_type));
++			memcpy(&sector, ex + 12, sizeof(sector));
++			if (target_type != 0 /* linear */ ||
++			    sector > userdata_sectors || count > userdata_sectors - sector) {
++				return false;
++			}
++			ufs_dsu_lp_tmp[x].sector = sector;
++			ufs_dsu_lp_tmp[x].count = count;
++			bytes += count * 512;
++		}
++		*out_count = n;
++		*out_bytes = bytes;
++		return true;
++	}
++	return false;
++}
++
++static bool
++ufs_dsu_scan_metadata(uint32_t meta_part, uint32_t data_part, uint32_t *count_out, uint64_t *bytes_out)
++{
++	const uint64_t chunk = 1u << 20, overlap = 64u << 10;
++	uint64_t meta_bytes, userdata_sectors, first_bytes = 0, found = 0;
++	uint32_t first_count = 0;
++	uint8_t *buf;
++	bool ok = true;
++
++	if (ufs_page->part[meta_part].block_size != 4096) {
++		printf("ufs: dsu: metadata block size %u is not 4096\n", ufs_page->part[meta_part].block_size);
++		return false;
++	}
++	buf = kalloc_data(chunk, Z_WAITOK);
++	if (buf == NULL) {
++		printf("ufs: dsu: no memory for the metadata scan\n");
++		return false;
++	}
++	meta_bytes = ufs_part_bytes(meta_part);
++	userdata_sectors = ufs_part_bytes(data_part) / 512ULL;
++	for (uint64_t at = 0; ok && at < meta_bytes; at += chunk - overlap) {
++		uint64_t n = meta_bytes - at < chunk ? meta_bytes - at : chunk;
++
++		n -= n % 4096ULL;
++		if (n < 4096) {
++			break;
++		}
++		if (ufshc_read(ufs_lun[meta_part], ufs_lun_offset[meta_part] + at, buf, n) != 0) {
++			printf("ufs: dsu: metadata read failed at %llu\n", at);
++			ok = false;
++			break;
++		}
++		/* only blocks in the first part of the window start a copy: the last 64 KB are read again next time */
++		for (uint64_t b = 0; b + 4096 <= n && (b < chunk - overlap || at + n == meta_bytes); b += 4096) {
++			uint32_t count;
++			uint64_t bytes;
++
++			if (*(const uint32_t *)(buf + b) != LP_GEOMETRY_MAGIC ||
++			    !ufs_dsu_parse(buf + b, n - b, userdata_sectors, &count, &bytes)) {
++				continue;
++			}
++			if (found == 0) {
++				first_count = count;
++				first_bytes = bytes;
++				memcpy(ufs_dsu_lp, ufs_dsu_lp_tmp, (size_t)count * sizeof(ufs_dsu_lp[0]));
++				printf("ufs: dsu: lp_metadata at %llu of metadata: system_gsi %llu bytes in %u extents, the first at sector %llu\n",
++				    at + b, bytes, count, ufs_dsu_lp[0].sector);
++			} else {
++				bool same = (bytes == first_bytes && count == first_count);
++
++				for (uint32_t x = 0; same && x < count; x++) {
++					same = ufs_dsu_lp_tmp[x].sector == ufs_dsu_lp[x].sector &&
++					    ufs_dsu_lp_tmp[x].count == ufs_dsu_lp[x].count;
++				}
++				if (!same) {
++					printf("ufs: dsu: two different copies of the metadata: not choosing\n");
++					ok = false;
++					break;
++				}
++			}
++			found++;
++		}
++		if (at + n >= meta_bytes) {
++			break;
++		}
++	}
++	kfree_data(buf, chunk);
++	if (!ok) {
++		return false;
++	}
++	if (found == 0) {
++		printf("ufs: dsu: no lp_metadata with a system_gsi in the metadata partition\n");
++		return false;
++	}
++	*count_out = first_count;
++	*bytes_out = first_bytes;
++	return true;
++}
++
++/*
++ * Sixfold native verification of the loader's DSU: metadata lp_metadata copies agree, sizes and
++ * alignment hold, and the extents' block 0, 12 GiB block and last block read natively match what
++ * the loader read through UEFI. On success the tail [12 GiB, end) becomes /dev/[r]ufs_hfs.
++ */
++static bool
++ufs_dsu_native_setup(uint32_t dsu_part, bool have_refs, const uint8_t *ref_blk0,
++    const uint8_t *ref_hfs0, const uint8_t *ref_last, bool write_arg, bool want_write)
++{
++	uint32_t meta_part = ufs_entry("metadata"), data_part = ufs_entry("userdata");
++	uint32_t lp_count = 0, hfs_count = 0;
++	uint64_t parsed_bytes = 0, tail_bytes, tail_log = 0, nx_bytes = 0;
++	uint64_t userdata_bytes;
++	struct ufshc_extent *phys_exts = NULL;
++	uint8_t *chk = NULL;
++	bool ok = false;
++
++	if (!have_refs) {
++		printf("ufs: dsu: no reference blocks from the loader\n");
++		return false;
++	}
++	if (meta_part >= ufs_parts || data_part >= ufs_parts) {
++		printf("ufs: dsu: no %s partition\n", meta_part >= ufs_parts ? "metadata" : "userdata");
++		return false;
++	}
++	if (ufs_lun[meta_part] == 0xff) {
++		printf("ufs: dsu: metadata is not on a mapped logical unit\n");
++		return false;
++	}
++	if (ufs_lun[data_part] != 0) {
++		printf("ufs: dsu: userdata is not on LUN 0 (LUN %u)\n", ufs_lun[data_part]);
++		return false;
++	}
++	if ((ufs_lun_offset[data_part] % 4096ULL) != 0) {
++		printf("ufs: dsu: userdata does not begin on a 4096-byte boundary\n");
++		return false;
++	}
++	if (!ufs_dsu_scan_metadata(meta_part, data_part, &lp_count, &parsed_bytes)) {
++		return false;
++	}
++	if (parsed_bytes != ufs_part_bytes(dsu_part) || parsed_bytes < UFS_DSU_MIN_BYTES) {
++		printf("ufs: dsu: parsed %llu bytes != dsu partition %llu bytes (minimum %llu)\n",
++		    parsed_bytes, ufs_part_bytes(dsu_part), UFS_DSU_MIN_BYTES);
++		return false;
++	}
++	userdata_bytes = ufs_part_bytes(data_part);
++	{
++		uint64_t userdata_sectors = userdata_bytes / 512ULL, log = 0;
++
++		for (uint32_t i = 0; i < lp_count; i++) {
++			uint64_t sector = ufs_dsu_lp[i].sector, count = ufs_dsu_lp[i].count, len;
++
++			if (count == 0 || (sector % 8) != 0 || (count % 8) != 0) {
++				printf("ufs: dsu: extent %u is not 4096-byte aligned (%llu at sector %llu)\n",
++				    i, count, sector);
++				return false;
++			}
++			if (sector > userdata_sectors || count > userdata_sectors - sector ||
++			    (sector + count) * 512ULL > userdata_bytes) {
++				printf("ufs: dsu: extent %u (%llu sectors at %llu) is outside userdata\n",
++				    i, count, sector);
++				return false;
++			}
++			len = count * 512ULL;
++			ufs_dsu_exts[i].log_off = log;
++			ufs_dsu_exts[i].phys_off = ufs_lun_offset[data_part] + sector * 512ULL;
++			ufs_dsu_exts[i].len = len;
++			log += len;
++		}
++		if (log != parsed_bytes) {
++			printf("ufs: dsu: extents cover %llu bytes, not %llu\n", log, parsed_bytes);
++			return false;
++		}
++	}
++	ufs_dsu_ext_count = lp_count;
++	ufs_dsu_bytes = parsed_bytes;
++
++	chk = kalloc_data(4096, Z_WAITOK);
++	if (chk == NULL) {
++		printf("ufs: dsu: no memory for the verification buffer\n");
++		return false;
++	}
++	if (ufs_dsu_extent_io(ufs_dsu_exts, ufs_dsu_ext_count, ufs_dsu_bytes, 0, chk, 4096, false) != 0 ||
++	    memcmp(chk, ref_blk0, 4096) != 0) {
++		printf("ufs: dsu: native block 0 differs from the loader's\n");
++		goto out;
++	}
++	if (memcmp(chk + 32, "NXSB", 4) != 0 || *(const uint32_t *)(chk + 36) != 4096u) {
++		printf("ufs: dsu: block 0 is not an APFS NXSB with 4096-byte blocks\n");
++		goto out;
++	}
++	{
++		uint64_t nx_blocks = *(const uint64_t *)(chk + 40);
++
++		if (nx_blocks > UFS_DSU_HFS_OFFSET / 4096ULL) {
++			printf("ufs: dsu: NXSB %llu MiB exceeds the %llu MiB isolation band\n",
++			    (nx_blocks * 4096ULL) >> 20, UFS_DSU_HFS_OFFSET >> 20);
++			goto out;
++		}
++		nx_bytes = nx_blocks * 4096ULL;
++	}
++	if (ufs_dsu_extent_io(ufs_dsu_exts, ufs_dsu_ext_count, ufs_dsu_bytes, UFS_DSU_HFS_OFFSET, chk, 4096, false) != 0 ||
++	    memcmp(chk, ref_hfs0, 4096) != 0) {
++		printf("ufs: dsu: native 12G block differs from the loader's\n");
++		goto out;
++	}
++	if (ufs_dsu_extent_io(ufs_dsu_exts, ufs_dsu_ext_count, ufs_dsu_bytes, parsed_bytes - 4096ULL, chk, 4096, false) != 0 ||
++	    memcmp(chk, ref_last, 4096) != 0) {
++		printf("ufs: dsu: native last block differs from the loader's\n");
++		goto out;
++	}
++
++	tail_bytes = parsed_bytes - UFS_DSU_HFS_OFFSET;
++	for (uint32_t i = 0; i < ufs_dsu_ext_count; i++) {
++		const struct ufs_dsu_ext *e = &ufs_dsu_exts[i];
++		uint64_t start = e->log_off > UFS_DSU_HFS_OFFSET ? e->log_off : UFS_DSU_HFS_OFFSET;
++		uint64_t end = e->log_off + e->len;
++		struct ufs_dsu_ext *t;
++
++		if (end <= UFS_DSU_HFS_OFFSET || start >= parsed_bytes) {
++			continue;
++		}
++		if (end > parsed_bytes) {
++			end = parsed_bytes;
++		}
++		if (start >= end) {
++			continue;
++		}
++		if (hfs_count >= UFS_DSU_MAX_EXTENTS) {
++			printf("ufs: dsu: too many tail extents\n");
++			goto out;
++		}
++		t = &ufs_dsu_hfs_exts[hfs_count++];
++		t->log_off = tail_log;
++		t->phys_off = e->phys_off + (start - e->log_off);
++		t->len = end - start;
++		if ((t->phys_off % 4096ULL) != 0 || (t->len % 4096ULL) != 0) {
++			printf("ufs: dsu: tail extent %u is not 4096-byte aligned\n", hfs_count - 1);
++			goto out;
++		}
++		tail_log += t->len;
++	}
++	if (hfs_count == 0 || tail_log != tail_bytes) {
++		printf("ufs: dsu: tail covers %llu bytes, not %llu\n", tail_log, tail_bytes);
++		goto out;
++	}
++	phys_exts = kalloc_data((size_t)hfs_count * sizeof(*phys_exts), Z_WAITOK);
++	if (phys_exts == NULL) {
++		printf("ufs: dsu: no memory for the hardware whitelist\n");
++		goto out;
++	}
++	for (uint32_t i = 0; i < hfs_count; i++) {
++		phys_exts[i].first_lba = ufs_dsu_hfs_exts[i].phys_off / 4096ULL;
++		phys_exts[i].blocks = ufs_dsu_hfs_exts[i].len / 4096ULL;
++	}
++
++	ufs_dsu_native_ready = true;
++	ufs_dsu_hfs_ext_count = hfs_count;
++	printf("ufs: dsu: native verified %u extents (%llu MiB), NXSB %llu MiB <= %llu MiB, blk0/12G/last MATCH; tail %llu MiB in %u extents\n",
++	    ufs_dsu_ext_count, parsed_bytes >> 20, nx_bytes >> 20, UFS_DSU_HFS_OFFSET >> 20,
++	    tail_bytes >> 20, hfs_count);
++
++	if (want_write) {
++		if (!ufshc_set_write_extents(0, phys_exts, hfs_count)) {
++			printf("ufs: dsu: the hardware write whitelist refused the tail extents\n");
++			ufs_dsu_native_ready = false;
++			ufs_dsu_hfs_ext_count = 0;
++			ufs_hfs_bytes = 0;
++			goto out;
++		}
++		ufs_hfs_bytes = tail_bytes;
++		ufs_hfs_dsu_mode = true;
++		if (devfs_make_node(makedev(ufs_bmajor, UFS_HFS_MINOR), DEVFS_BLOCK,
++		    UID_ROOT, GID_OPERATOR, 0640, "ufs_hfs") == NULL ||
++		    devfs_make_node(makedev(ufs_cmajor, UFS_HFS_MINOR), DEVFS_CHAR,
++		    UID_ROOT, GID_OPERATOR, 0640, "rufs_hfs") == NULL) {
++			printf("ufs: dsu: could not create /dev/[r]ufs_hfs\n");
++			ufs_hfs_dsu_mode = false;
++			ufs_dsu_native_ready = false;
++			ufs_dsu_hfs_ext_count = 0;
++			ufs_hfs_bytes = 0;
++			goto out;
++		}
++		ufs_hfs_ready = 1;
++		printf("ufs: dsu: writable HFSX tail /dev/[r]ufs_hfs ready: %llu MiB (LUN 0, %u extents)\n",
++		    tail_bytes >> 20, hfs_count);
++	} else if (!write_arg) {
++		ufs_hfs_bytes = 0;
++		ufs_hfs_ready = 0;
++		printf("ufs: dsu: write=OFF (ufs_write=1 not set); /dev/ufs_dsu running in native read-only mode\n");
++	}
++	ok = true;
++out:
++	if (chk != NULL) {
++		kfree_data(chk, 4096);
++	}
++	if (phys_exts != NULL) {
++		kfree_data(phys_exts, (size_t)hfs_count * sizeof(*phys_exts));
++	}
++	return ok;
+ }
+ 
+ /*
+@@ -1938,10 +2381,13 @@
+ 	 * has to be the partition the port was set up with, in everything the loader's table says of
+ 	 * it; the loader looks at its GUIDs besides, and refuses the same bounds of its own accord.
+ 	 */
++	bool ufs_write_arg = false;
+ 	check = 0;
+ 	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
+ 		uint32_t offered = ufs_page->write_part_plus_one;
+ 
++		ufs_write_arg = true;
++
+ 		(void)offered;
+ 		for (uint32_t i = 0; i < ufs_parts; i++) {
+ 			const char *why = NULL;
+@@ -2014,37 +2460,110 @@
+ 				ufs_native_in(false);
+ 				printf("ufs: native: dry run: the list stays in for the end of the run\n");
+ 			}
+-		} else if (ufs_native_map(true)) {
+-			ufs_native_mapped = true;
+-			if (ufs_write_part >= 0 && ufs_lun[ufs_write_part] == 0) {
+-				ufshc_set_write_window(0, UFS_DARWIN_FIRST, UFS_DARWIN_BLOCKS);
+-				if (devfs_make_node(makedev(ufs_bmajor, UFS_HFS_MINOR), DEVFS_BLOCK,
+-				    UID_ROOT, GID_OPERATOR, 0640, "ufs_hfs") != NULL &&
+-				    devfs_make_node(makedev(ufs_cmajor, UFS_HFS_MINOR), DEVFS_CHAR,
+-				    UID_ROOT, GID_OPERATOR, 0640, "rufs_hfs") != NULL) {
+-					ufs_hfs_ready = 1;
+-					printf("ufs: bounded writable /dev/[r]ufs_hfs ready: LUN 0 LBA %llu..%llu (%llu MiB HFSX window; var_store [0..18 GiB) untouched)\n",
+-					    UFS_HFS_ABS_FIRST, UFS_HFS_ABS_FIRST + UFS_HFS_BLOCKS - 1,
+-					    UFS_HFS_BYTES >> 20);
++		} else {
++			int dsu_part = -1;
++			bool have_refs = false;
++			uint8_t *ref_blk0 = NULL, *ref_hfs0 = NULL, *ref_last = NULL;
++
++			/* Find the DSU partition and read its reference blocks while UEFI's list is still in. */
++			for (uint32_t i = 0; i < ufs_parts; i++) {
++				volatile struct loader_block_part *e = &ufs_page->part[i];
++
++				if ((e->flags & BLOCK_PART_UNIT) != 0) {
++					continue;
+ 				}
++				if ((e->flags & BLOCK_PART_DSU) != 0 ||
++				    strcmp((const char *)e->name, "dsu") == 0) {
++					dsu_part = (int)i;
++					break;
++				}
+ 			}
+-			if (compare != 0) {
+-				/* right here, in bsd_init's thread, and then back to the loader */
+-				ufs_native_check();
+-				redwood_ufs_report("after the check");
+-				loader_return();
++			if (dsu_part >= 0) {
++				uint64_t bytes = ufs_part_bytes((uint32_t)dsu_part);
++
++				if (bytes >= UFS_DSU_MIN_BYTES) {
++					ref_blk0 = kalloc_data(4096, Z_WAITOK);
++					ref_hfs0 = kalloc_data(4096, Z_WAITOK);
++					ref_last = kalloc_data(4096, Z_WAITOK);
++					if (ref_blk0 != NULL && ref_hfs0 != NULL && ref_last != NULL) {
++						if (ufs_read_mailbox((uint32_t)dsu_part, 0, ref_blk0, 4096) == 0 &&
++						    ufs_read_mailbox((uint32_t)dsu_part, UFS_DSU_HFS_OFFSET, ref_hfs0, 4096) == 0 &&
++						    ufs_read_mailbox((uint32_t)dsu_part, bytes - 4096ULL, ref_last, 4096) == 0) {
++							have_refs = true;
++						} else {
++							printf("ufs: dsu: could not read the reference blocks through the loader\n");
++						}
++					} else {
++						printf("ufs: dsu: no memory for the reference blocks\n");
++					}
++				} else {
++					printf("ufs: dsu: partition is %llu MiB, below the %llu MiB minimum\n",
++					    bytes >> 20, UFS_DSU_MIN_BYTES >> 20);
++				}
++				ufs_dsu_part = dsu_part;
+ 			}
+-			ufs_native_on = true;
+-			compare = 0;
+-			if (PE_parse_boot_argn("ufs_native_bench", &compare, sizeof(compare)) && compare != 0) {
+-				ufs_native_bench();
+-				redwood_ufs_report("after the bench");
+-				loader_return();
++			if (ufs_native_map(true)) {
++				bool dsu_ok = true;
++
++				if (dsu_part >= 0) {
++					bool want_write = ufs_write_arg && ufs_write_part < 0;
++
++					dsu_ok = ufs_dsu_native_setup((uint32_t)dsu_part, have_refs,
++					    ref_blk0, ref_hfs0, ref_last, ufs_write_arg, want_write);
++					if (!dsu_ok) {
++						ufs_native_out("dsu native map failed");
++						ufs_native_mapped = false;
++						ufs_dsu_native_ready = false;
++						ufs_dsu_hfs_ext_count = 0;
++						ufs_hfs_bytes = 0;
++						ufs_dsu_part = -1;
++						printf("ufs: dsu: native map failed: falling back to the loader's page (UEFI mailbox)\n");
++					}
++				}
++				if (dsu_ok) {
++					ufs_native_mapped = true;
++					if (ufs_write_part >= 0 && ufs_lun[ufs_write_part] == 0) {
++						ufs_hfs_bytes = UFS_HFS_BYTES;
++						ufshc_set_write_window(0, UFS_DARWIN_FIRST, UFS_DARWIN_BLOCKS);
++						if (devfs_make_node(makedev(ufs_bmajor, UFS_HFS_MINOR), DEVFS_BLOCK,
++						    UID_ROOT, GID_OPERATOR, 0640, "ufs_hfs") != NULL &&
++						    devfs_make_node(makedev(ufs_cmajor, UFS_HFS_MINOR), DEVFS_CHAR,
++						    UID_ROOT, GID_OPERATOR, 0640, "rufs_hfs") != NULL) {
++							ufs_hfs_ready = 1;
++							printf("ufs: bounded writable /dev/[r]ufs_hfs ready: LUN 0 LBA %llu..%llu (%llu MiB HFSX window; var_store [0..18 GiB) untouched)\n",
++							    UFS_HFS_ABS_FIRST, UFS_HFS_ABS_FIRST + UFS_HFS_BLOCKS - 1,
++							    UFS_HFS_BYTES >> 20);
++						}
++					}
++					if (compare != 0) {
++						/* right here, in bsd_init's thread, and then back to the loader */
++						ufs_native_check();
++						redwood_ufs_report("after the check");
++						loader_return();
++					}
++					ufs_native_on = true;
++					compare = 0;
++					if (PE_parse_boot_argn("ufs_native_bench", &compare, sizeof(compare)) && compare != 0) {
++						ufs_native_bench();
++						redwood_ufs_report("after the bench");
++						loader_return();
++					}
++					printf("ufs: the partitions (LUN 0-%u) are read by this kernel's own UFS driver, its list in the "
++					    "controller (kern.redwood.ufs_native=0: through the loader)\n", ufs_native_luns - 1);
++				}
++			} else {
++				ufs_dsu_part = -1;
++				printf("ufs: this kernel's own UFS driver is not used: through the loader\n");
+ 			}
+-			printf("ufs: the partitions (LUN 0-%u) are read by this kernel's own UFS driver, its list in the "
+-			    "controller (kern.redwood.ufs_native=0: through the loader)\n", ufs_native_luns - 1);
+-		} else {
+-			printf("ufs: this kernel's own UFS driver is not used: through the loader\n");
++			if (ref_blk0 != NULL) {
++				kfree_data(ref_blk0, 4096);
++			}
++			if (ref_hfs0 != NULL) {
++				kfree_data(ref_hfs0, 4096);
++			}
++			if (ref_last != NULL) {
++				kfree_data(ref_last, 4096);
++			}
+ 		}
+ 	}
+ 
+@@ -2083,6 +2602,13 @@
+ 	if (ufs_page == NULL) {
+ 		return;
+ 	}
++	{
++		extern boolean_t ml_get_interrupts_enabled(void);
++
++		if (ufs_hfs_ready && ufs_native_on && ml_get_interrupts_enabled()) {
++			(void)ufs_hfs_sync();
++		}
++	}
+ 	ufs_closing = true;
+ 	__asm__ volatile ("dmb sy" ::: "memory");
+ 	clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);

@@ -1,0 +1,147 @@
+--- /tmp/wip27-pre/redwood_ufshc.h	2026-12-24 12:34:28
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/bsd/dev/redwood_ufshc.h	2026-12-24 12:37:57
+@@ -39,4 +39,14 @@
+ void ufshc_report(const char *when);
+ void redwood_ufs_quiesce(void);
+ 
++/* Read-only UFS RPMB W-LUN (0xC4) helpers for the QTEE RPMB listener. */
++struct ufshc_rpmb_info {
++	uint32_t size_mult;
++	uint32_t rel_wr_sec_c;
++	uint32_t max_xfer_bytes;
++};
++int ufshc_rpmb_get_info(struct ufshc_rpmb_info *info);
++int ufshc_rpmb_spo(const uint8_t *buf, uint32_t len);
++int ufshc_rpmb_spi(uint8_t *buf, uint32_t len);
++
+ #endif
+--- /tmp/wip27-pre/redwood_ufshc.c	2026-12-24 12:34:28
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/bsd/dev/redwood_ufshc.c	2026-12-24 12:41:16
+@@ -63,7 +63,7 @@
+ #include <sys/sysctl.h>
+ #include <sys/hakios_bb_efs.h>
+ #include <vm/vm_kern.h>
+-#include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_*/kmem_alloc moved to the internal header */
++#include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_* kmem_alloc moved to the internal header */
+ #include <vm/memory_types.h>
+ #include "redwood_ufshc.h"
+ 
+@@ -477,13 +477,23 @@
+ 	}
+ 	return NULL;
+ }
++
++/* Defined in redwood_ufshc_rpmb.inc, included near the end of this file. */
++static const char *hc_refusal_rpmb_or_query(const uint8_t *upiu, uint32_t dw0);
+ 
+ static bool
+ ufshc_permitted(const uint8_t *upiu, uint32_t dw0)
+ {
+ 	const char *why;
+ 
+-	if (upiu[16] == 0x2a && (dw0 & UTRD_DD_MASK) == UTRD_DD_OUT) {
++	/*
++	 * Only RPMB W-LUN (0xC4) and UFS QUERY REQUEST commands use the
++	 * narrow read-only RPMB/Query whitelist; ordinary LUN 0..5 commands
++	 * (reads, writes, sync) keep using hc_refusal()/write/sync gates.
++	 */
++	if ((upiu[0] & 0x3fu) == 0x16u || upiu[2] == 0xc4u) {
++		why = hc_refusal_rpmb_or_query(upiu, dw0);
++	} else if (upiu[16] == 0x2a && (dw0 & UTRD_DD_MASK) == UTRD_DD_OUT) {
+ 		why = hc_write_refusal(upiu, dw0);
+ 	} else if (upiu[16] == 0x35 && (dw0 & UTRD_DD_MASK) == UTRD_DD_NONE) {
+ 		why = hc_sync_refusal(upiu, dw0);
+@@ -1758,3 +1768,5 @@
+ 	hc_put_back_print("at the end", &r, true);
+ 	hc_report("at the end", true);
+ }
++
++#include "redwood_ufshc_rpmb.inc"
+--- /tmp/wip27-pre/files	2026-12-24 12:34:28
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/bsd/conf/files	2026-12-22 18:15:34
+@@ -701,6 +701,8 @@
+ bsd/dev/hakios_ipa_v55.c	standard
+ 
+ bsd/dev/hakios_nx789j_modem.c	standard
++
++bsd/dev/hakios_qtee.c	standard
+ 
+ bsd/dev/hakios_nx789j_tftp.c	standard
+ 
+--- /tmp/wip27-pre/hakios_nx789j_modem.c	2026-12-22 18:13:50
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/bsd/dev/hakios_nx789j_modem.c	2026-12-24 12:40:54
+@@ -11763,6 +11763,9 @@
+ 	}
+ 	return true;
+ }
++
++/* APPS-side qteels_v01 (svc 1059) server: bridges MPSS Smart Transmit to QTEE CPFM */
++#include "hakios_modem_qteels.inc"
+ 
+ /* Announce all M1 APPS-side QRTR servers: pd-mapper(64), rmtfs(14), dhms(52), ssreq(53), tftp(4096 x 16) */
+ static void
+@@ -11780,7 +11783,7 @@
+ 		{ QMI_SVC_DHMS,      QMI_DHMS_INST_WORD,  QRTR_LOCAL_PORT_DHMS  },
+ 		{ QMI_SVC_SSREQ,     QMI_SSREQ_INST_WORD, QRTR_LOCAL_PORT_SSREQ },
+ 	};
+-	uint32_t core_ok = 0U, tftp_ok = 0U, ipa_ok = 0U;
++	uint32_t core_ok = 0U, tftp_ok = 0U, ipa_ok = 0U, qteels_ok = 0U;
+ 
+ 	if (!force && q->servers_announced) {
+ 		return;
+@@ -11817,12 +11820,25 @@
+ 			ipa_ok = 1U;
+ 		}
+ 	}
+-	if (core_ok == 4U && tftp_ok == QRTR_LOCAL_PORT_TFTP_COUNT && (!ctx->ipa_enabled || ipa_ok == 1U)) {
++	/* When bb_qtee!=0 (default in M1 mode), advertise qteels_v01 (svc=1059, v1 inst=0) @ 0x4017 */
++	if (mpss_qteels_enabled()) {
++		struct mpss_qrtr_ctrl ns = {
++			.cmd = QRTR_PKT_NEW_SERVER,
++			.w = { QMI_SVC_QTEELS, QMI_QTEELS_INST_WORD, QRTR_NODE_APPS, QRTR_LOCAL_PORT_QTEELS },
++		};
++		if (qrtr_send(g, QRTR_PKT_NEW_SERVER, QRTR_PORT_CTRL, dst_node, QRTR_PORT_CTRL,
++		    &ns, (uint32_t)sizeof(ns)) == 0) {
++			qteels_ok = 1U;
++		}
++	}
++	if (core_ok == 4U && tftp_ok == QRTR_LOCAL_PORT_TFTP_COUNT &&
++	    (!ctx->ipa_enabled || ipa_ok == 1U) && (!mpss_qteels_enabled() || qteels_ok == 1U)) {
+ 		q->servers_announced = true;
+ 	}
+-	say("mpss-m1:   QRTR NEW_SERVER -> node %u: core=%u/4 (pd64/rmtfs14/dhms52/ssreq53), tftp4096=%u/16%s\n",
++	say("mpss-m1:   QRTR NEW_SERVER -> node %u: core=%u/4 (pd64/rmtfs14/dhms52/ssreq53), tftp4096=%u/16%s%s\n",
+ 	    dst_node, core_ok, tftp_ok,
+-	    ctx->ipa_enabled ? (ipa_ok ? ", ipa49=1/1" : ", ipa49=0/1") : "");
++	    ctx->ipa_enabled ? (ipa_ok ? ", ipa49=1/1" : ", ipa49=0/1") : "",
++	    mpss_qteels_enabled() ? (qteels_ok ? ", qteels=1/1" : ", qteels=0/1") : "");
+ }
+ 
+ static void mpss_m2_nas_send_queries(struct mpss_m1_ctx *ctx);
+@@ -13893,6 +13909,8 @@
+ 			mpss_m1_rmtfs_handle_req(&ctx->rmtfs, h.src_node, h.src_port, txn, msg_id, tlvs, tlv_len);
+ 		} else if (h.dst_port == QRTR_LOCAL_PORT_DHMS && flags == QMI_FLAG_REQ) {
+ 			mpss_m1_dhms_handle_req(&ctx->dhms, h.src_node, h.src_port, txn, msg_id, tlvs, tlv_len);
++		} else if (h.dst_port == QRTR_LOCAL_PORT_QTEELS && flags == QMI_FLAG_REQ) {
++			mpss_qteels_handle_req(ctx, h.src_node, h.src_port, txn, msg_id, tlvs, tlv_len);
+ 		} else if (h.dst_port == QRTR_LOCAL_PORT_SSREQ && flags == QMI_FLAG_REQ) {
+ 			mpss_m1_ssreq_handle_req(&ctx->ssreq, h.src_node, h.src_port, txn, msg_id, tlvs, tlv_len);
+ 		} else if (h.dst_port == QRTR_LOCAL_PORT_SERVREG) {
+@@ -14365,6 +14383,7 @@
+ 	bool last_fatal = false;
+ 
+ 	__atomic_store_n(&mpss_m1_stop_req, 0U, __ATOMIC_RELEASE);
++	mpss_qteels_session_reset();
+ 
+ 	(void)PE_parse_boot_argn("mpss_keep", &keep, sizeof(keep));
+ 	(void)PE_parse_boot_argn("mpss_probe_timeout", &timeout_s, sizeof(timeout_s));
+@@ -15141,6 +15160,9 @@
+ 					break;
+ 				}
+ 				gl_pump(glp);
++				if (glp->open && !glp->broken && mpss_qteels_drain_tx(ctx)) {
++					did_work = true;
++				}
+ 				if (glp->ch_reconnects != gl_reconn_seen) {
+ 					gl_reconn_seen = glp->ch_reconnects;
+ 					t_open = 0ULL;

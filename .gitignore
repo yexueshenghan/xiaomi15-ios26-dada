@@ -1,0 +1,20 @@
+# Release binaries are distributed via GitHub Releases, never in git history
+release-assets/
+*.img
+*.bin
+*.apfs
+*.apk
+*.macho
+*.dylib
+*.zip
+*.tar.gz
+*.simg
+
+# Build outputs / caches
+BUILD/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Local logs
+logs/

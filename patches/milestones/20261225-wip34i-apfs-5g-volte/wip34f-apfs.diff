@@ -1,0 +1,28 @@
+# wip34f-apfs diff — compile mbuf_tag_init() call on BCM2837 (unconditional for this port) so m_tag_type_table is populated before machine_lockdown()
+# base: /tmp/wip34f-pre/startup.c (sha256 8c0e4826b321b0f2285d2cf935f73c5ce932219a77798213970f6ec5320d3689)
+# modified: <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/osfmk/kern/startup.c
+# kernel: mach.development.bcm2837 19724408 B sha256 44777efbbcb38565ba24aad6b82fff12a4a0bffb5e41cd431d4a2e2fe54e15fa
+# payload: scratch/wip26-work/wip34f-apfs.bin 92924792 B sha256 bd3034d41a3a05ff50e6b1cbe99069be4a70d0cf18a83d8e5338f8f9d0e651b0
+# ramdisk: mac-kit-bb-pref/out/ramdisk-k90stack-pref-wip34d-apfs.apfs 73199616 B sha256 e870c8e66fb897869445c04bc4e8c3bc58e642492e6ffcdae9ea535f53c9f2d0
+# cmdline: 656 B (identical to wip34d-apfs.bin), sha256 00cfbc4043afe0ec8a4bc998752f1a040c63527b1d9009fa7aa9bb1a5c1eddc5
+
+--- /tmp/wip34f-pre/startup.c	2026-12-25 16:57:29
++++ <HOME>/ios26-dada-work/k90-full/work/wip-dada-k90/osfmk/kern/startup.c	2026-12-25 16:57:31
+@@ -135,7 +135,7 @@
+ #include <mach/host_info.h>
+ #include <pthread/workqueue_internal.h>
+ 
+-#if SOCKETS
++#if SOCKETS || defined(BCM2837)
+ extern void mbuf_tag_init(void);
+ #endif
+ 
+@@ -893,7 +893,7 @@
+ 	kernel_bootstrap_log("OSKextRemoveKextBootstrap");
+ 	OSKextRemoveKextBootstrap();
+ 
+-#if SOCKETS
++#if SOCKETS || defined(BCM2837)
+ 	/*
+ 	 * Initialize callback table before machine lockdown
+ 	 */
