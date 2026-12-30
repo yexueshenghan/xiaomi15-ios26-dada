@@ -1,0 +1,39 @@
+--- a/tools/userland-driver/annibalemetal_buffer_pipeline.inc
++++ b/tools/userland-driver/annibalemetal_buffer_pipeline.inc
+@@ -312,6 +312,7 @@
+ 	return _responsibleProcess != 0 ? _responsibleProcess : getpid();
+ }
+ - (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
++- (int)setOwnerWithIdentity:(unsigned int)task_id_token { (void)task_id_token; return 0; }
+ - (void)addDebugMarker:(NSString *)marker range:(NSRange)range { (void)marker; (void)range; }
+ - (void)removeAllDebugMarkers { }
+ 
+--- a/tools/userland-driver/annibalemetal_texture.inc
++++ b/tools/userland-driver/annibalemetal_texture.inc
+@@ -588,6 +588,7 @@
+ 	return _responsibleProcess != 0 ? _responsibleProcess : getpid();
+ }
+ - (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
++- (int)setOwnerWithIdentity:(unsigned int)task_id_token { (void)task_id_token; return 0; }
+ 
+ @end
+ 
+@@ -781,7 +782,7 @@
+  */
+ - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes
+ {
+-	return MAX([super iosurfaceReadOnlyTextureAlignmentBytes], 64);
++	return MAX([super iosurfaceReadOnlyTextureAlignmentBytes], 16);
+ }
+ 
+ - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes
+--- a/tools/userland-driver/annibalemetal_heap.inc
++++ b/tools/userland-driver/annibalemetal_heap.inc
+@@ -168,6 +168,7 @@
+ 
+ /* Nothing here is ever volatile (see the buffer's own answer), so NonVolatile. */
+ - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
++- (int)setOwnerWithIdentity:(unsigned int)task_id_token { (void)task_id_token; return 0; }
+ 
+ - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
+ {

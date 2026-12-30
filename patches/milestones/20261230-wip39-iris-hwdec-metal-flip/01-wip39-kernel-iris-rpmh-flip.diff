@@ -1,0 +1,2184 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -124,6 +124,10 @@
+ bsd/dev/annibale/hakios_k90_bridge.c	standard
+ bsd/dev/annibale/annibale_gpu_dispatch.c	standard
+ bsd/dev/annibale/annibale_rpmh.c	standard
++bsd/dev/annibale/annibale_apps_smmu.c	standard
++bsd/dev/annibale/annibale_iris.c	standard
++bsd/dev/annibale/annibale_iris_hw.c	standard
++bsd/dev/annibale/annibale_iris_hfi.c	standard
+ bsd/dev/adreno8/adreno8.c	standard
+ bsd/dev/adreno8/adreno8_cx.c	standard
+ bsd/dev/adreno8/adreno8_clock.c	standard
+--- a/bsd/sys/annibale_rpmh.h
++++ b/bsd/sys/annibale_rpmh.h
+@@ -50,13 +50,15 @@
+ #define ANNIBALE_RPMH_CLIENT_LEGACY     0u
+ #define ANNIBALE_RPMH_CLIENT_MODEM      1u
+ #define ANNIBALE_RPMH_CLIENT_UFS        2u
+-#define ANNIBALE_RPMH_CLIENTS           3u
++#define ANNIBALE_RPMH_CLIENT_VIDEO      3u
++#define ANNIBALE_RPMH_CLIENTS           4u
+ bool annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level);
+ bool annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, uint32_t vote_y, bool keepalive);
+ /* icc-rpmh bcm_aggregate() for one node of BCM `name`: kbps * width / divisor * 1000 / unit, with the BCM's width and
+  * unit from CMD_DB. The divisor is the node's buswidth for a peak (times its channels for an average); 0 leaves the
+  * width out. */
+ uint32_t annibale_rpmh_bcm_kbps(const char *name, uint64_t kbps, uint32_t divisor);
++bool annibale_rpmh_multimedia(uint32_t client, uint64_t kbps, bool hf);
+ 
+ enum annibale_rpmh_ipa_icc_result {
+ 	ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED,
+--- a/bsd/dev/annibale/annibale_rpmh.c
++++ b/bsd/dev/annibale/annibale_rpmh.c
+@@ -675,6 +675,31 @@
+ }
+ 
+ bool
++annibale_rpmh_multimedia(uint32_t client, uint64_t kbps, bool hf)
++{
++	/*
++	 * On Xiaomi 15 (dada), MC0/SH0/ACV are owned by hakios_dada_cpu.c and SH1 by
++	 * hakios_dada_wifi.c via hakios_rpmh_write() (outside annibale_rpmh's table), and
++	 * the live DPU 12.0 / MDSS display relies on mmcx.lvl >= NOM, mxc.lvl >= NOM, and
++	 * MM1 remaining active. Never clobber MC0/SH0/ACV/SH1 and never drop mmcx/mxc/MM1
++	 * below the display-safe floor when Iris goes idle (iris_hw_rest).
++	 */
++	uint32_t level = ANNIBALE_RPMPD_LEVEL_NOM;
++	bool ok = true;
++
++	ok = annibale_rpmh_arc_request(client, "mmcx.lvl", level) && ok;
++	ok = annibale_rpmh_arc_request(client, "mxc.lvl", level) && ok;
++	ok = annibale_rpmh_bcm_request(client, "MM1", 0, 0x1u, true) && ok;
++	if (hf) {
++		uint64_t peak = kbps + kbps / 4u;
++		uint32_t x = kbps != 0 ? annibale_rpmh_bcm_kbps("MM0", kbps, 32u * 2u) : 0u;
++		uint32_t y = kbps != 0 ? annibale_rpmh_bcm_kbps("MM0", peak, 32u) : 0u;
++		ok = annibale_rpmh_bcm_request(client, "MM0", x, y, false) && ok;
++	}
++	return ok;
++}
++
++bool
+ annibale_rpmh_arc_vote(const char *name, uint32_t min_level)
+ {
+ 	return annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_LEGACY, name, min_level);
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -47,6 +47,7 @@
+ void loader_return(void);
+ extern void redwood_adreno_quiesce(void);
+ extern void hakios_dada_gpu_quiesce(void);
++extern bool annibale_iris_return_quiesce(void);
+ extern void redwood_adreno_stop(void);
+ extern void redwood_adreno_minute(void);
+ extern void redwood_wifi_stop(void);
+@@ -522,6 +523,7 @@
+ 	redwood_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
+ 	redwood_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
+ 	hakios_dada_gpu_quiesce();     /* (dada's) */
++	(void)annibale_iris_return_quiesce();
+ 	redwood_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
+ 	redwood_adsp_quiesce();         /* nor the audio DSP */
+ 	hakios_nx789j_modem_quiesce();  /* nor MPSS/DTB/IPA PAS (prevents warm-latch across reboot) */
+--- a/bsd/sys/annibale_iris.h
++++ b/bsd/sys/annibale_iris.h
+@@ -11,9 +11,13 @@
+ 
+ #define IRIS_CODEC_H264         1u      /* 'avc1' */
+ #define IRIS_CODEC_HEVC         2u      /* 'hvc1' / 'hev1' */
++#define IRIS_CODEC_VP9          3u      /* 'vp09' */
++#define IRIS_CODEC_AV1          4u      /* 'av01' */
+ 
+ #define IRIS_CODEC_MASK_H264    (1u << IRIS_CODEC_H264)
+ #define IRIS_CODEC_MASK_HEVC    (1u << IRIS_CODEC_HEVC)
++#define IRIS_CODEC_MASK_VP9     (1u << IRIS_CODEC_VP9)
++#define IRIS_CODEC_MASK_AV1     (1u << IRIS_CODEC_AV1)
+ 
+ #define IRIS_INFO_DEV_PRESENT   0x01u
+ #define IRIS_INFO_FW_PRESENT    0x02u
+@@ -24,6 +28,8 @@
+ #define IRIS_FRAME_NEED_MORE    0x04u
+ #define IRIS_FRAME_DRAIN        0x08u
+ #define IRIS_FRAME_POLL         0x10u
++#define IRIS_FRAME_NO_OUTPUT    0x20u    /* Out: invisible alt-ref / no-output frame; out_tag retired without image. */
++#define IRIS_FRAME_EXPECT_NO_OUTPUT 0x40u /* In: caller verified VP9/AV1 AU has only invisible frames (show_frame==0). */
+ 
+ struct iris_device_info {
+ 	uint32_t version;
+@@ -62,7 +68,7 @@
+ /* Low-latency AVC: one NV12 frame in, one Annex B access unit out. */
+ #define IRIS_MIN_DIM 64
+ #define IRIS_MAX_BITSTREAM_BYTES (4u * 1024u * 1024u)
+-#define IRIS_AVC_MAX_PIXELS (1920 * 1080)
++#define IRIS_AVC_MAX_PIXELS (1920 * 1440)
+ #define IRIS_AVC_MIN_BITRATE 64000
+ #define IRIS_AVC_MAX_INTERVAL 600
+ 
+--- a/bsd/dev/annibale/annibale_iris.c
++++ b/bsd/dev/annibale/annibale_iris.c
+@@ -4,7 +4,9 @@
+  * bring-up runs lazily on ioctl under iris_lock.
+  */
+ #ifndef ANNIBALE_IRIS_HOST_TEST
++#include <kern/clock.h>
+ #include <kern/locks.h>
++#include <kern/thread_call.h>
+ #include <libkern/libkern.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <sys/conf.h>
+@@ -17,6 +19,8 @@
+ 
+ struct iris_controller g_iris;
+ 
++#include "annibale_iris_budget.inc"
++
+ #ifndef ANNIBALE_IRIS_HOST_TEST
+ static LCK_GRP_DECLARE(iris_lck_grp, "annibale-iris");
+ static LCK_MTX_DECLARE(iris_lock, &iris_lck_grp);
+@@ -38,6 +42,60 @@
+ {
+ 	return p != NULL ? proc_pid(p) : 0;
+ }
++
++#define IRIS_REST_MS    3000u           /* a player that seeks or goes on to the next video opens a new session at once */
++
++static void iris_rest_later(void);
++
++/* The node's close comes with its last user only: a session whose process ended before that is ended here. */
++static bool
++iris_session_orphaned(const struct iris_session *s)
++{
++	struct proc *owner = s->owner_pid != 0 ? proc_find(s->owner_pid) : NULL;
++
++	if (owner != NULL) {
++		proc_rele(owner);
++	}
++	return s->owner_pid != 0 && owner == NULL;
++}
++
++static void
++iris_rest(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	bool used = false;
++
++	iris_lock_acquire();
++	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
++		struct iris_session *s = &g_iris.sessions[i];
++
++		if (s->active && iris_session_orphaned(s) && iris_hfi_session_close(s) == 0) {
++			iris_say("slot %u: its process is gone\n", s->session_id);
++			memset(s, 0, sizeof(*s));
++			iris_budget_retune();
++		}
++		used = used || s->active;
++	}
++	if (used) {
++		iris_rest_later();
++	} else {
++		iris_hw_rest();
++	}
++	iris_lock_release();
++}
++
++/* A session has begun or ended; with the lock. */
++static void
++iris_rest_later(void)
++{
++	static thread_call_t call;
++	uint64_t deadline;
++
++	if (call == NULL) {
++		call = thread_call_allocate(iris_rest, NULL);
++	}
++	clock_interval_to_deadline(IRIS_REST_MS, NSEC_PER_MSEC, &deadline);
++	thread_call_enter_delayed(call, deadline);
++}
+ #endif /* !ANNIBALE_IRIS_HOST_TEST */
+ 
+ static int
+@@ -47,15 +105,14 @@
+ }
+ 
+ static int
+-iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p)
++iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
+ {
+-	int pid = iris_caller_pid(p);
+ 	int error = 0;
+ 
+ 	iris_lock_acquire();
+ 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+ 		struct iris_session *s = &g_iris.sessions[i];
+-		if (s->active && (pid == 0 || s->owner_pid == pid)) {
++		if (s->active) {                /* (the last close: nobody has the node any more) */
+ 			int result = iris_hfi_session_close(s);
+ 			if (result == 0) memset(s, 0, sizeof(*s));
+ 			else {
+@@ -64,6 +121,7 @@
+ 			}
+ 		}
+ 	}
++	iris_rest_later();
+ 	iris_lock_release();
+ 	return error;
+ }
+@@ -82,7 +140,8 @@
+ 	if (iris_hw_probe_firmware()) {
+ 		out.flags |= IRIS_INFO_FW_PRESENT;
+ 		out.fw_size = g_iris.fw_size;
+-		out.codecs_mask = IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC;
++		out.codecs_mask = IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC |
++		    IRIS_CODEC_MASK_VP9 | IRIS_CODEC_MASK_AV1;
+ 	}
+ 	/* Probing stays free of side effects: mediaserverd issues GET_INFO when the
+ 	 * inject dylib loads, and powering the VPU here kept PAS 9 and its DMA up for
+@@ -98,19 +157,17 @@
+ static int
+ iris_ioctl_open_session(struct iris_session_params *params, int pid, const struct iris_encoder_params *enc)
+ {
+-	if (enc != NULL && (params->codec_type != IRIS_CODEC_H264 ||
+-	    params->width > 1920 || params->height > 1920 || ((params->width | params->height) & 1u) ||
+-	    params->width * params->height > IRIS_AVC_MAX_PIXELS ||
+-	    enc->fps == 0 || enc->fps > 60 || enc->bitrate < IRIS_AVC_MIN_BITRATE || enc->bitrate > 50000000 ||
+-	    enc->key_interval == 0 || enc->key_interval > IRIS_AVC_MAX_INTERVAL)) return EINVAL;
+-	if ((params->codec_type != IRIS_CODEC_H264 && params->codec_type != IRIS_CODEC_HEVC) ||
+-	    params->width < IRIS_MIN_DIM || params->width > IRIS_MAX_WIDTH ||
+-	    params->height < IRIS_MIN_DIM || params->height > IRIS_MAX_HEIGHT) {
+-		return EINVAL;
++	const struct iris_codec_caps *caps = NULL;
++	int cap_err = iris_validate_open_caps(params, enc, &caps);
++	if (cap_err != 0) {
++		return cap_err;
+ 	}
+ 	if (!iris_hw_ensure_ready()) {
+ 		return EOPNOTSUPP;
+ 	}
++	if (iris_budget_admit(caps, params->width, params->height, enc != NULL ? enc->fps : 0u) != 0) {
++		return EBUSY;
++	}
+ 
+ 	struct iris_session *slot = NULL;
+ 	uint32_t sid = 0;
+@@ -131,10 +188,16 @@
+ 	slot->width = params->width;
+ 	slot->height = params->height;
+ 	slot->owner_pid = pid;
++	slot->mbpf = iris_calc_mbpf(params->width, params->height);
+ 	if (enc != NULL) {
+ 		slot->bitrate = enc->bitrate;
+ 		slot->fps = enc->fps;
+ 		slot->key_interval = enc->key_interval;
++		slot->demand_fps = enc->fps;
++		slot->fps_measured = true;
++	} else {
++		slot->demand_fps = IRIS_MAX_FPS;
++		slot->fps_measured = false;
+ 	}
+ 	/* Reserve the slot before OPEN publishes any session or DMA addresses. */
+ 	slot->active = true;
+@@ -142,10 +205,15 @@
+ 	int err = iris_hfi_session_open(slot);
+ 	if (err != 0) {
+ 		int cleanup = iris_hfi_session_close(slot);
++
++		iris_rest_later();
+ 		if (cleanup == 0) memset(slot, 0, sizeof(*slot));
+ 		else iris_say("open cleanup retained slot=%u open_error=%d close_error=%d\n", sid, err, cleanup);
++		iris_budget_retune();
+ 		return cleanup != 0 ? cleanup : err;
+ 	}
++	iris_budget_retune();
++	iris_rest_later();
+ 	params->session_id = sid;
+ 	return 0;
+ }
+@@ -197,12 +265,20 @@
+ 		struct iris_session *s = iris_find_session(req->session_id);
+ 		err = s != NULL && s->bitrate && s->owner_pid == iris_caller_pid(p) ?
+ 		    iris_hfi_encode_frame(s, req) : EINVAL;
++		if (err == 0 && s != NULL && req->bytes != 0) {
++			iris_budget_record_input(s, req->bytes);
++		}
+ 		break;
+ 	}
+ 	case IRIS_IOC_DECODE_FRAME: {
+ 		struct iris_decode_frame *req = (struct iris_decode_frame *)data;
+ 		struct iris_session *s = iris_find_session(req->session_id);
++		bool submitted = (req->flags & (IRIS_FRAME_DRAIN | IRIS_FRAME_POLL)) == 0 && req->input_len != 0;
++		uint32_t in_len = req->input_len;
+ 		err = (s != NULL && !s->bitrate) ? iris_hfi_decode_frame(s, req) : EINVAL;
++		if (err == 0 && s != NULL && submitted) {
++			iris_budget_record_input(s, in_len);
++		}
+ 		break;
+ 	}
+ 	case IRIS_IOC_FLUSH_SESSION: {
+@@ -218,8 +294,10 @@
+ 			err = EINVAL;
+ 		} else {
+ 			err = iris_hfi_session_close(s);
++			iris_rest_later();
+ 			if (err == 0) memset(s, 0, sizeof(*s));
+ 			else iris_say("ioctl close retained slot=%u error=%d\n", sid, err);
++			iris_budget_retune();
+ 		}
+ 		break;
+ 	}
+@@ -245,6 +323,8 @@
+ 	.d_type = 0
+ };
+ 
++/* JPEG device omitted on dada Iris bring-up */
++
+ void
+ annibale_iris_init(void)
+ {
+@@ -266,4 +346,5 @@
+ 	} else {
+ 		iris_say("warning: failed to allocate cdevsw major for iris\n");
+ 	}
++	/* annibale_jpeg_init() omitted on dada Iris bring-up */
+ }
+--- a/bsd/dev/annibale/annibale_iris_hw.c
++++ b/bsd/dev/annibale/annibale_iris_hw.c
+@@ -234,7 +234,7 @@
+ 
+ 	const uint8_t *data = annibale_image_file("fw", "vpu35_4v.mbn", &sz, &disk);
+ 	if (data == NULL) {
+-		data = iris_vfs_read_fw("/annibale/fw/vpu35_4v.mbn", &sz);
++		data = iris_vfs_read_fw("/redwood/fw/vpu35_4v.mbn", &sz);
+ 	}
+ 	if (data == NULL) {
+ 		data = iris_vfs_read_fw("/private/var/firmware/vpu35_4v.mbn", &sz);
+@@ -664,13 +664,15 @@
+ 	iris_say("GDSC %s (+%#x) power-on timeout (gdscr=%#x cfg=%#x)\n", name, off, v, cfg);
+ 	return false;
+ }
++
++/* What Linux's iris driver asks for 4096x2160 at 60 pictures a second. */
++#define IRIS_MEM_KBPS           1608000u
+ 
+ static bool
+ iris_power_and_clocks(void)
+ {
+-	bool mmcx_ok = annibale_rpmh_arc_vote("mmcx.lvl", ANNIBALE_RPMPD_LEVEL_NOM);
+-	bool mxc_ok = annibale_rpmh_arc_vote("mxc.lvl", ANNIBALE_RPMPD_LEVEL_NOM);
+-	iris_say("RPMh votes mmcx=%u mxc=%u\n", (unsigned)mmcx_ok, (unsigned)mxc_ok);
++	annibale_busy(ANNIBALE_BUSY_VIDEO, true);
++	iris_say("RPMh votes %s\n", annibale_rpmh_multimedia(ANNIBALE_RPMH_CLIENT_VIDEO, IRIS_MEM_KBPS, false) ? "taken" : "REFUSED");
+ 
+ 	if (g_iris.gcc == 0) {
+ 		g_iris.gcc = ml_io_map(IRIS_GCC_PHYS, IRIS_GCC_SIZE);
+@@ -723,7 +725,8 @@
+ 	uint32_t pll_mode = mmio_r32(g_iris.vidcc, VIDCC_PLL0_MODE);
+ 	uint32_t pll_opmode = mmio_r32(g_iris.vidcc, VIDCC_PLL0_OPMODE);
+ 	if ((pll_mode & 1u) == 0 || (pll_opmode & 1u) == 0) {
+-		if ((mmio_r32(g_iris.vidcc, VIDCC_PLL0_L_VAL) & 0xffffu) == 0) {
++		uint32_t cur_l = mmio_r32(g_iris.vidcc, VIDCC_PLL0_L_VAL) & 0xffffu;
++		if (cur_l == 0) {
+ 			mmio_w32(g_iris.vidcc, VIDCC_PLL0_MODE, pll_mode & ~4u);
+ 			mmio_w32(g_iris.vidcc, VIDCC_PLL0_L_VAL, 0x44440025u);
+ 			mmio_w32(g_iris.vidcc, VIDCC_PLL0_ALPHA_VAL, 0x8000u);
+@@ -736,6 +739,9 @@
+ 			mmio_w32(g_iris.vidcc, VIDCC_PLL0_TEST_CTL_U, 0u);
+ 			mmio_w32(g_iris.vidcc, VIDCC_PLL0_MODE,
+ 			    mmio_r32(g_iris.vidcc, VIDCC_PLL0_MODE) & ~1u);
++		} else if (cur_l != 0x25u || g_iris.pll_dirty) {
++			mmio_w32(g_iris.vidcc, VIDCC_PLL0_L_VAL, 0x44440025u);
++			mmio_w32(g_iris.vidcc, VIDCC_PLL0_ALPHA_VAL, 0x8000u);
+ 		}
+ 		mmio_w32(g_iris.vidcc, VIDCC_PLL0_MODE,
+ 		    mmio_r32(g_iris.vidcc, VIDCC_PLL0_MODE) | 4u);
+@@ -799,6 +805,9 @@
+ 	    !iris_enable_cbcr(g_iris.gcc, GCC_VIDEO_AXI1_CBCR, true)) {
+ 		return false;
+ 	}
++	g_iris.opp_index = 0u;
++	g_iris.rail_opp_index = 4u; /* annibale_rpmh_multimedia votes NOM on both rails */
++	g_iris.pll_dirty = false;
+ 	return true;
+ }
+ 
+@@ -989,6 +998,7 @@
+ }
+ 
+ #include "annibale_iris_poweroff.inc"
++#include "annibale_iris_opp.inc"
+ 
+ bool annibale_iris_return_quiesce(void);
+ 
+@@ -1024,6 +1034,25 @@
+ 	return true;
+ }
+ 
++/*
++ * No session is left: the firmware ends and the unit goes off, as with the vendor's msm_vidc_core_deinit(), and the next
++ * session starts both anew. While it is on the chip does not sleep as a whole; that lasts to the end of the run if any
++ * step of this or of the start stays unconfirmed, and there is no further session then.
++ */
++void
++iris_hw_rest(void)
++{
++	if (g_iris.hw_ready && annibale_iris_return_quiesce()) {
++		iris_pll0_reset_to_base();
++		iris_clocks_down();
++		(void)annibale_rpmh_multimedia(ANNIBALE_RPMH_CLIENT_VIDEO, 0, false);
++		g_iris.rail_opp_index = 0u;
++		g_iris.hw_attempted = false;
++		annibale_busy(ANNIBALE_BUSY_VIDEO, false);
++		iris_say("no session: off\n");
++	}
++}
++
+ static bool
+ iris_boot_controller(void)
+ {
+--- a/bsd/dev/annibale/annibale_iris_hfi.c
++++ b/bsd/dev/annibale/annibale_iris_hfi.c
+@@ -395,12 +395,15 @@
+ {
+ 	return iris_queue_buffer_ts(session_id, port, buf_type, idx, iova, buf_size, data_size, 0, buf_flags);
+ }
++
++#include "annibale_iris_codecs.inc"
+ 
+ static bool
+ iris_free_session_buffers(struct iris_session *s)
+ {
+ 	struct iris_dma_buf *bufs[] = { &s->bitstream, &s->intern_bin, &s->intern_comv,
+-		&s->intern_non_comv, &s->intern_line, &s->intern_persist, &s->intern_dpb, &s->psc_comv };
++		&s->intern_non_comv, &s->intern_line, &s->intern_persist, &s->intern_dpb,
++		&s->intern_partial, &s->psc_comv };
+ 	bool freed = true;
+ 	for (uint32_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) {
+ 		if (!iris_dma_free_unmap(bufs[i])) freed = false;
+@@ -437,43 +440,27 @@
+ 	uint32_t hdr_ratio = s->codec_type == IRIS_CODEC_H264 ? 1u : 2u;
+ 	sizes[0] = (iris_align(yuv * hdr_ratio / 4u, 256u) +
+ 	    iris_align(yuv * (4u - hdr_ratio) / 4u, 256u)) * 4u;
+-	uint32_t non_comv, line, persist;
+ 	uint32_t qp = iris_align(((w + 63u) / 64u) * ((h + 63u) / 64u) * 128u, 256u);
+ 	uint32_t meta = iris_align(iris_align(h, 16u) * 32u, 256u);
+ 	uint32_t top = iris_align(iris_align(w, 32u) / 32u * 256u, 256u) + 31u * 256u;
+ 	if (top < 32u * iris_align(h, 8u)) top = 32u * iris_align(h, 8u);
+ 	uint32_t vpss = 2u * top + 2u * iris_align(iris_align(h, 8u) / 2u * 64u, 32u);
+ 	if (s->codec_type == IRIS_CODEC_H264) {
+-		uint32_t slices = iris_align(h, 32u) / 16u * 48u;
+-		if (slices > 1800u) slices = 1800u;
+-		non_comv = iris_align(slices * 128u, 256u) + iris_align(slices * 512u, 256u) + 32u * 2048u;
+-		line = iris_align(640u * iris_align(w, 16u) * 3u, 256u) +
+-		    iris_align(64u * mw, 256u) + iris_align(64u * mh, 256u) * 4u +
+-		    iris_align(16u * mw, 256u) + iris_align(16u * mh, 256u) * 4u +
+-		    iris_align(384u * mw, 256u) + iris_align(128u * mw, 256u) + 2u * meta + qp;
+-		persist = (256u + 32u) * 512u + 3328u * 66u + 32u * 4096u;
++		sizes[0] = iris_align(sizes[0], 65536u);
++		sizes[1] = iris_comv_size(s, w, h, IRIS_DEC_COMV_COUNT);
++		iris_h264_sizes(w, h, mw, mh, meta, qp, vpss, sizes);
++	} else if (s->codec_type == IRIS_CODEC_VP9) {
++		iris_vp9_sizes(w, h, yuv, vpss, sizes);
++	} else if (s->codec_type == IRIS_CODEC_AV1) {
++		iris_av1_sizes(w, h, yuv, vpss, sizes);
+ 	} else {
+-		uint32_t lcw = iris_align(w, 64u) / 16u, lch = iris_align(h, 64u) / 16u;
+-		uint32_t slices = iris_align(lcw * lch * 32u, 256u);
+-		if (slices > 3601u) slices = 3601u;
+-		uint32_t vpp = 2u * iris_align(slices, 4u) * 256u;
+-		if (vpp > 0x100000u) vpp = 0x100000u;
+-		non_comv = iris_align(2u * slices * 64u, 256u) + iris_align(vpp, 256u) +
+-		    iris_align(32u * 20u * 22u * 4u, 256u) + iris_align(4u * lcw * lch, 256u) +
+-		    32u * 2048u + 4096u;
+-		line = iris_align(640u * (iris_align(w, 64u) + 8u) * 2u, 256u) +
+-		    iris_align(64u * lcw, 256u) + iris_align(64u * lch, 256u) * 4u +
+-		    iris_align(((h + 63u) / 8u) * 16u, 256u) * 4u + iris_align(128u * mw, 256u) +
+-		    iris_align(384u * mw, 256u) + iris_align(((w + 63u) / 64u) * 128u, 256u) +
+-		    iris_align(((h + 63u) / 64u) * 128u, 256u) * 4u + 4u * meta + qp;
+-		persist = 100u * 1024u + 48u * 3072u + (128u * 32u + 1u) * 4u + 32u * 4096u;
++		sizes[0] = iris_align(sizes[0], 65536u);
++		sizes[1] = iris_comv_size(s, w, h, IRIS_DEC_COMV_COUNT);
++		iris_hevc_sizes(w, h, mw, meta, qp, vpss, sizes);
+ 	}
+-	sizes[1] = iris_comv_size(s, w, h, IRIS_DEC_COMV_COUNT);
+-	sizes[2] = iris_align(non_comv, 65536u);
+-	sizes[3] = iris_align(line + vpss, 65536u);
+-	sizes[4] = iris_align(persist, 65536u);
+-	sizes[0] = iris_align(sizes[0], 65536u);
+-	sizes[5] = iris_align(s->dpb_frame_size * IRIS_DPB_POOL_COUNT, 65536u);
++	uint32_t dpb_slots = (s->codec_type == IRIS_CODEC_AV1 || s->codec_type == IRIS_CODEC_VP9)
++	    ? 11u : IRIS_DPB_POOL_COUNT;
++	sizes[5] = iris_align(s->dpb_frame_size * dpb_slots, 65536u);
+ }
+ 
+ static void iris_encoder_sizes(const struct iris_session *s, uint32_t sizes[6]);
+@@ -492,7 +479,10 @@
+ 	uint32_t sizes[6];
+ 	if (s->bitrate) iris_encoder_sizes(s, sizes);
+ 	else iris_internal_sizes(s, s->width, s->height, sizes);
+-	uint64_t total = 0;
++	uint32_t partial_size = (!s->bitrate &&
++	    (s->codec_type == IRIS_CODEC_AV1 || s->codec_type == IRIS_CODEC_VP9)) ?
++	    iris_av1_ibc_size(s->width, s->height) : 0u;
++	uint64_t total = partial_size;
+ 	for (uint32_t i = 0; i < 6u; i++) total += sizes[i];
+ 	if (total > IRIS_IOVA_SESSION_STRIDE ||
+ 	    (uint64_t)s->raw_frame_size * IRIS_RAW_POOL_COUNT > IRIS_IOVA_RAW_SESSION_STRIDE) {
+@@ -501,13 +491,23 @@
+ 		return EOPNOTSUPP;
+ 	}
+ 	struct iris_dma_buf *bufs[] = { &s->intern_bin, &s->intern_comv, &s->intern_non_comv,
+-		&s->intern_line, &s->intern_persist, &s->intern_dpb };
++		&s->intern_line, &s->intern_persist };
+ 	uint32_t slot = s->session_id - 1u;
+-	uint32_t cur = IRIS_IOVA_INTERNAL_BASE + slot * IRIS_IOVA_SESSION_STRIDE;
+-	for (uint32_t i = 0; i < 6u; i++) {
++	uint32_t cur = iris_session_internal_iova(s->session_id);
++	for (uint32_t i = 0; i < 5u; i++) {
++		if (sizes[i] == 0u) continue;
+ 		if (!iris_dma_alloc_map(bufs[i], cur, sizes[i], false)) return ENOMEM;
+ 		cur += bufs[i]->size;
+ 	}
++	if (partial_size != 0u) {
++		if (!iris_dma_alloc_map(&s->intern_partial, cur, partial_size, false)) return ENOMEM;
++		cur += s->intern_partial.size;
++	}
++	/* Keep intern_dpb last so PSC DPB growth and P010 reconfiguration expand in place safely. */
++	if (sizes[5] != 0u) {
++		if (!iris_dma_alloc_map(&s->intern_dpb, cur, sizes[5], false)) return ENOMEM;
++		cur += s->intern_dpb.size;
++	}
+ 	uint32_t bs = IRIS_IOVA_BITSTREAM_BASE + slot * IRIS_IOVA_BITSTREAM_STRIDE;
+ 	if (!iris_dma_alloc_map(&s->bitstream, bs, IRIS_MAX_BITSTREAM_BYTES, true)) return ENOMEM;
+ 	cur = IRIS_IOVA_RAW_BASE + slot * IRIS_IOVA_RAW_SESSION_STRIDE;
+@@ -519,29 +519,12 @@
+ 	return 0;
+ }
+ 
+-enum {
+-	PSC_RES, PSC_CROP_LT, PSC_CROP_RB, PSC_DEPTH, PSC_CODED, PSC_MIN_COUNT,
+-	PSC_POC, PSC_PROFILE, PSC_LEVEL, PSC_TIER, PSC_COLOR
+-};
+-static int iris_psc_index(uint32_t type);
+-
+-static const uint32_t iris_avc_change[] = {
+-	HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
+-	HFI_PROP_CODED_FRAMES, HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PROP_PIC_ORDER_CNT_TYPE,
+-	HFI_PROP_PROFILE, HFI_PROP_LEVEL, HFI_PROP_SIGNAL_COLOR_INFO
+-};
+-static const uint32_t iris_hevc_change[] = {
+-	HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
+-	HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PROP_PROFILE, HFI_PROP_LEVEL,
+-	HFI_PROP_TIER, HFI_PROP_SIGNAL_COLOR_INFO
+-};
+-
+ static bool
+ iris_subscribe_port(struct iris_pkt_buf *b, const struct iris_session *s, uint32_t port)
+ {
+-	const uint32_t *props = s->codec_type == IRIS_CODEC_H264 ? iris_avc_change : iris_hevc_change;
+-	uint32_t count = s->codec_type == IRIS_CODEC_H264 ? 9u : 8u;
+-	uint32_t payload[10] = { HFI_MODE_PORT_SETTINGS_CHANGE };
++	uint32_t count = 0;
++	const uint32_t *props = iris_psc_props_for_codec(s->codec_type, &count);
++	uint32_t payload[12] = { HFI_MODE_PORT_SETTINGS_CHANGE };
+ 	memcpy(payload + 1, props, count * sizeof(uint32_t));
+ 	uint32_t flags = HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_RESPONSE_REQUIRED;
+ 	if (!pkt_add(b, HFI_CMD_SUBSCRIBE_MODE, flags, HFI_PAYLOAD_U32_ARRAY,
+@@ -549,7 +532,7 @@
+ 	/* Native AVC/HEVC input subscription publishes the initial output minimum. */
+ 	if (port == HFI_PORT_BITSTREAM &&
+ 	    !pkt_add_u32(b, HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_HOST_FLAGS_NONE,
+-	    HFI_PAYLOAD_U32, port, 4u)) return false;
++	    HFI_PAYLOAD_U32, port, iris_codec_min_output(s->codec_type))) return false;
+ 	if (port == HFI_PORT_RAW) {
+ 		for (uint32_t i = 0; i < count; i++) {
+ 			int index = iris_psc_index(props[i]);
+@@ -564,6 +547,9 @@
+ 	count = 2u;
+ 	if (port == HFI_PORT_RAW && s->codec_type == IRIS_CODEC_H264) {
+ 		payload[count++] = HFI_PROP_CABAC_SESSION;
++	} else if (port == HFI_PORT_RAW && s->codec_type == IRIS_CODEC_AV1) {
++		payload[count++] = HFI_PROP_WORST_COMPRESSION_RATIO;
++		payload[count++] = HFI_PROP_WORST_COMPLEXITY_FACTOR;
+ 	}
+ 	return pkt_add(b, HFI_CMD_SUBSCRIBE_MODE, flags, HFI_PAYLOAD_U32_ARRAY,
+ 	    port, payload, count * sizeof(uint32_t));
+@@ -597,24 +583,6 @@
+ }
+ 
+ static int
+-iris_psc_index(uint32_t type)
+-{
+-	switch (type) {
+-	case HFI_PROP_BITSTREAM_RESOLUTION: return PSC_RES;
+-	case HFI_PROP_CROP_OFFSETS: return PSC_CROP_LT;
+-	case HFI_PROP_LUMA_CHROMA_BIT_DEPTH: return PSC_DEPTH;
+-	case HFI_PROP_CODED_FRAMES: return PSC_CODED;
+-	case HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT: return PSC_MIN_COUNT;
+-	case HFI_PROP_PIC_ORDER_CNT_TYPE: return PSC_POC;
+-	case HFI_PROP_PROFILE: return PSC_PROFILE;
+-	case HFI_PROP_LEVEL: return PSC_LEVEL;
+-	case HFI_PROP_TIER: return PSC_TIER;
+-	case HFI_PROP_SIGNAL_COLOR_INFO: return PSC_COLOR;
+-	default: return -1;
+-	}
+-}
+-
+-static int
+ iris_read_property(struct iris_session *s, const struct hfi_packet *pkt)
+ {
+ 	int index = iris_psc_index(pkt->type);
+@@ -670,12 +638,15 @@
+ static int
+ iris_start_output(struct iris_session *s)
+ {
+-	uint32_t required = (1u << PSC_RES) | (1u << PSC_CROP_LT) | (1u << PSC_DEPTH) |
+-	    (1u << PSC_MIN_COUNT) | (1u << PSC_PROFILE) | (1u << PSC_LEVEL) | (1u << PSC_COLOR);
+-	required |= s->codec_type == IRIS_CODEC_H264 ?
+-	    (1u << PSC_CODED) | (1u << PSC_POC) : 1u << PSC_TIER;
++	uint32_t required = (1u << PSC_RES) | (1u << PSC_DEPTH) | (1u << PSC_MIN_COUNT);
++	if (s->codec_type == IRIS_CODEC_H264 || s->codec_type == IRIS_CODEC_HEVC) {
++		required |= (1u << PSC_CROP_LT) | (1u << PSC_PROFILE) | (1u << PSC_LEVEL) | (1u << PSC_COLOR);
++	}
++	if (s->codec_type == IRIS_CODEC_H264) required |= (1u << PSC_CODED) | (1u << PSC_POC);
++	else if (s->codec_type == IRIS_CODEC_HEVC) required |= 1u << PSC_TIER;
+ 	uint32_t count = s->psc_values[PSC_MIN_COUNT];
+-	bool is_10bit = s->codec_type == IRIS_CODEC_HEVC && s->psc_values[PSC_DEPTH] == 0x000a000au;
++	bool is_10bit = (s->codec_type == IRIS_CODEC_HEVC || s->codec_type == IRIS_CODEC_VP9 ||
++	    s->codec_type == IRIS_CODEC_AV1) && s->psc_values[PSC_DEPTH] == 0x000a000au;
+ 	bool depth_ok = s->psc_values[PSC_DEPTH] == 0x00080008u || is_10bit;
+ 	iris_say("PSC sid=%u seen=0x%x required=0x%x resolution=0x%x crop=0x%x/0x%x depth=0x%x min=%u\n",
+ 	    s->wire_session_id, s->psc_seen, required, s->psc_values[PSC_RES],
+@@ -691,11 +662,11 @@
+ 		return EOPNOTSUPP;
+ 	}
+ 	uint32_t raw_target = count < IRIS_RAW_POOL_COUNT ? IRIS_RAW_POOL_COUNT : count;
++	uint32_t dpb_slots = s->intern_dpb.size / s->dpb_frame_size;
+ 	if (is_10bit) {
+ 		int p010_err = iris_reconfigure_p010(s, raw_target);
+ 		if (p010_err != 0) return p010_err;
+-	} else if (count > IRIS_DPB_POOL_COUNT &&
+-	    s->intern_dpb.size / s->dpb_frame_size >= IRIS_DPB_POOL_COUNT) {
++	} else if (count > dpb_slots && dpb_slots >= IRIS_DPB_POOL_COUNT) {
+ 		int dpb_err = iris_reallocate_dpb(s, count);
+ 		if (dpb_err != 0) return dpb_err;
+ 	}
+@@ -803,6 +774,8 @@
+ 	if (s->error != 0) return s == target ? s->error : 0;
+ 	/* Native Gen2 clears DATA_CORRUPT before each message, then processes info before BUFFER. */
+ 	bool psc = false, data_corrupt = false;
++	s->input_no_output = false;
++	s->last_picture_type = 0u;
+ 	for (uint32_t off = sizeof(*hdr); off < len; ) {
+ 		const struct hfi_packet *pkt = (const struct hfi_packet *)(msg + off);
+ 		psc |= !s->bitrate && pkt->type == HFI_CMD_SETTINGS_CHANGE && pkt->port == HFI_PORT_BITSTREAM;
+@@ -815,10 +788,7 @@
+ 		s->error = EOPNOTSUPP;
+ 		return s == target ? s->error : 0;
+ 	}
+-	if (psc && !runtime_psc) {
+-		s->psc_seen = 0;
+-		memset(s->psc_values, 0, sizeof(s->psc_values));
+-	}
++	if (psc && !runtime_psc) iris_seed_psc_defaults(s);
+ 	for (uint32_t off = sizeof(*hdr); off < len; ) {
+ 		const struct hfi_packet *pkt = (const struct hfi_packet *)(msg + off);
+ 		if (s->response_logs < 32u || pkt->type == HFI_CMD_STOP || pkt->type == HFI_CMD_CLOSE) {
+@@ -830,6 +800,14 @@
+ 			s->response_logs++;
+ 		}
+ 		int error = iris_read_property(s, pkt);
++		if ((pkt->flags & HFI_FW_FLAGS_INFORMATION) == 0) {
++			if (pkt->type == HFI_PROP_NO_OUTPUT && pkt->port == HFI_PORT_BITSTREAM) {
++				s->input_no_output = true;
++			} else if (pkt->type == HFI_PROP_PICTURE_TYPE && pkt->port == HFI_PORT_RAW &&
++			    pkt->size - sizeof(*pkt) >= 4u) {
++				memcpy(&s->last_picture_type, (const uint8_t *)pkt + sizeof(*pkt), 4u);
++			}
++		}
+ #if ANNIBALE_IRIS_BUFFER_DIAGNOSTICS
+ 		if (pkt->type == HFI_INFO_DATA_CORRUPT)
+ 			iris_say("data corrupt sid=%u hdr=%u port=%u flags=0x%x\n",
+@@ -922,8 +900,7 @@
+ int
+ iris_hfi_session_open(struct iris_session *s)
+ {
+-	uint32_t codec = s->codec_type == IRIS_CODEC_H264 ? HFI_CODEC_DECODE_AVC :
+-	    s->codec_type == IRIS_CODEC_HEVC ? HFI_CODEC_DECODE_HEVC : 0;
++	uint32_t codec = iris_codec_hfi_id(s->codec_type);
+ 	if (codec == 0) return EOPNOTSUPP;
+ 	if (g_iris.next_wire_session_id == UINT32_MAX) return EBUSY;
+ 	s->wire_session_id = ++g_iris.next_wire_session_id;
+@@ -953,13 +930,16 @@
+ 	    HFI_PORT_BITSTREAM, 1u) ||
+ 	    !pkt_add_u32(&b, HFI_PROP_STAGE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,
+ 	    HFI_PORT_NONE, 1u) ||
++	    (s->intern_comv.size != 0u &&
+ 	    !pkt_add_u32(&b, HFI_PROP_COMV_BUFFER_COUNT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,
+-	    HFI_PORT_BITSTREAM, IRIS_DEC_COMV_COUNT) || !iris_cmdq_write(&b)) goto failed;
++	    HFI_PORT_BITSTREAM, s->codec_type == IRIS_CODEC_AV1 ? 11u : IRIS_DEC_COMV_COUNT)) ||
++	    !iris_cmdq_write(&b) || !iris_publish_vp9_av1_open_props(s)) goto failed;
+ 	const struct iris_dma_buf *bufs[] = { &s->intern_persist, &s->intern_bin, &s->intern_comv,
+-		&s->intern_non_comv, &s->intern_line };
++		&s->intern_non_comv, &s->intern_line, &s->intern_partial };
+ 	const uint32_t types[] = { HFI_BUFFER_PERSIST, HFI_BUFFER_BIN, HFI_BUFFER_COMV,
+-		HFI_BUFFER_NON_COMV, HFI_BUFFER_LINE };
+-	for (uint32_t i = 0; i < 5u; i++) {
++		HFI_BUFFER_NON_COMV, HFI_BUFFER_LINE, HFI_BUFFER_PARTIAL };
++	for (uint32_t i = 0; i < 6u; i++) {
++		if (bufs[i]->size == 0u) continue;
+ 		uint32_t port = types[i] == HFI_BUFFER_PERSIST ? HFI_PORT_NONE : HFI_PORT_BITSTREAM;
+ 		if (!iris_queue_buffer(s->wire_session_id, port, types[i], 0u,
+ 		    bufs[i]->iova, bufs[i]->size, 0u, 0u)) goto failed;
+@@ -991,24 +971,10 @@
+ 	const uint8_t *src_uv = src_y + (size_t)s->y_stride * s->y_scanlines;
+ 	uint32_t uv_rows = (s->height + 1u) / 2u;
+ 
+-	if (req->out_user_y != 0) {
+-		for (uint32_t row = 0; row < s->height; row++) {
+-			int err = copyout(src_y + (size_t)row * s->y_stride,
+-			    (user_addr_t)(req->out_user_y + (uint64_t)row * dst_stride), copy_w);
+-			if (err != 0) {
+-				return err;
+-			}
+-		}
+-	}
+-	if (req->out_user_uv != 0) {
+-		for (uint32_t row = 0; row < uv_rows; row++) {
+-			int err = copyout(src_uv + (size_t)row * s->uv_stride,
+-			    (user_addr_t)(req->out_user_uv + (uint64_t)row * dst_stride), copy_w);
+-			if (err != 0) {
+-				return err;
+-			}
+-		}
+-	}
++	int err = iris_copy_plane_out(src_y, s->y_stride, req->out_user_y, dst_stride, copy_w, s->height);
++	if (err != 0) return err;
++	err = iris_copy_plane_out(src_uv, s->uv_stride, req->out_user_uv, dst_stride, copy_w, uv_rows);
++	if (err != 0) return err;
+ 
+ 	req->out_stride = dst_stride;
+ 	req->flags = IRIS_FRAME_DECODED;
+@@ -1032,6 +998,9 @@
+ 			if (error != 0) return -error;
+ 			req->out_tag = hb->timestamp;
+ 		}
++		if ((decoded || corrupt) && s->no_output_tag == hb->timestamp) {
++			s->no_output_tag = 0;
++		}
+ 		s->raw_state[i] = IRIS_RAW_HOST;
+ 		if (!s->closing && !s->drain_last) {
+ 			if (!iris_queue_buffer(s->wire_session_id, HFI_PORT_RAW, HFI_BUFFER_RAW, i,
+@@ -1040,6 +1009,12 @@
+ 		}
+ 		if ((decoded || corrupt) && req != NULL) return 1;
+ 	}
++	if (s->no_output_tag != 0 && req != NULL) {
++		req->flags = IRIS_FRAME_NO_OUTPUT;
++		req->out_tag = s->no_output_tag;
++		s->no_output_tag = 0;
++		return 1;
++	}
+ 	return 0;
+ }
+ 
+@@ -1095,6 +1070,17 @@
+ 		/* Ordinary submits must observe the exact input return before reusing its DMA region. */
+ 		int output = 0;
+ 		if (draining || poll || !s->input_queued) output = iris_take_output(s, req);
++		else if (!s->closing && !s->drain_last) {
++			/* Recycle hidden/empty RAW buffers immediately so multi-frame AV1 TUs never stall RAW pool. */
++			for (uint32_t j = 0; j < s->raw_count; j++) {
++				if (s->raw_state[j] == IRIS_RAW_RETURNED && s->raw_done[j].data_size == 0) {
++					s->raw_state[j] = IRIS_RAW_HOST;
++					if (!iris_queue_buffer(s->wire_session_id, HFI_PORT_RAW, HFI_BUFFER_RAW, j,
++					    s->raw[j].iova, s->raw[j].size, 0, 0)) return EIO;
++					s->raw_state[j] = IRIS_RAW_QUEUED;
++				}
++			}
++		}
+ 		if (output < 0) return -output;
+ 		if (output > 0 && req != NULL) return 0;
+ 		if (draining && s->drain_ack && s->drain_last && !s->input_queued) {
+@@ -1139,6 +1125,9 @@
+ 		memset((void *)(s->bitstream.kva + req->input_len), 0, bytes - req->input_len);
+ 		iris_cache_clean_inval((const void *)s->bitstream.kva, bytes);
+ 		uint32_t index = s->next_input_idx;
++		if ((flags & IRIS_FRAME_EXPECT_NO_OUTPUT) != 0 && req->in_tag != 0) {
++			iris_record_noshow_tag(s, req->in_tag);
++		}
+ 		if (!iris_queue_buffer_ts(s->wire_session_id, HFI_PORT_BITSTREAM, HFI_BUFFER_BITSTREAM,
+ 		    index, s->bitstream.iova, s->bitstream.size, req->input_len, req->in_tag, 0)) return EIO;
+ 		s->next_input_idx++;
+--- a/bsd/dev/annibale/annibale_iris_buffers.inc
++++ b/bsd/dev/annibale/annibale_iris_buffers.inc
+@@ -2,6 +2,8 @@
+ static uint32_t
+ iris_comv_size(const struct iris_session *s, uint32_t w, uint32_t h, uint32_t count)
+ {
++	if (s->codec_type == IRIS_CODEC_VP9) return 0u;
++	if (s->codec_type == IRIS_CODEC_AV1) return iris_av1_comv_size(w, h, count);
+ 	uint32_t mw = (w + 15u) / 16u;
+ 	uint32_t mh = (h + 15u) / 16u;
+ 	uint32_t frame;
+@@ -19,12 +21,14 @@
+ static int
+ iris_negotiate_comv(struct iris_session *s, uint32_t count)
+ {
+-	if (count <= IRIS_DEC_COMV_COUNT) return 0;
++	if (s->intern_comv.size == 0) return 0;
++	uint32_t open_comv_count = s->codec_type == IRIS_CODEC_AV1 ? 11u : IRIS_DEC_COMV_COUNT;
++	if (count <= open_comv_count) return 0;
+ 
+ 	uint32_t w = s->psc_values[PSC_RES] >> 16, h = s->psc_values[PSC_RES] & 0xffffu;
+ 	uint32_t size = iris_comv_size(s, w, h, count);
+-	uint32_t iova = IRIS_IOVA_PSC_COMV_BASE + (s->session_id - 1u) * IRIS_IOVA_SESSION_STRIDE;
+-	if (size == 0 || size > IRIS_IOVA_SESSION_STRIDE || (uint64_t)iova + size > IRIS_IOVA_RAW_BASE) {
++	uint32_t iova = iris_session_psc_comv_iova(s->session_id);
++	if (size == 0 || size > IRIS_IOVA_PSC_COMV_STRIDE || (uint64_t)iova + size > IRIS_IOVA_LIMIT) {
+ 		s->psc_rejected = true;
+ 		return EOPNOTSUPP;
+ 	}
+@@ -48,6 +52,27 @@
+ 	return 0;
+ }
+ 
++static void
++iris_record_noshow_tag(struct iris_session *s, uint64_t tag)
++{
++	if (tag == 0) return;
++	s->noshow_tags[s->noshow_head & 7u] = tag;
++	s->noshow_head = (uint8_t)((s->noshow_head + 1u) & 7u);
++}
++
++static bool
++iris_consume_noshow_tag(struct iris_session *s, uint64_t tag)
++{
++	if (tag == 0) return false;
++	for (uint32_t i = 0; i < 8u; i++) {
++		if (s->noshow_tags[i] == tag) {
++			s->noshow_tags[i] = 0;
++			return true;
++		}
++	}
++	return false;
++}
++
+ static int
+ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool data_corrupt)
+ {
+@@ -79,6 +104,11 @@
+ 		    hb->index != s->next_input_idx - 1u || hb->base_address != s->bitstream.iova ||
+ 		    hb->data_offset != 0 || hb->buffer_size != s->bitstream.size) return EIO;
+ 		s->input_queued = false;
++		if (s->input_no_output && !s->closing) {
++			(void)iris_consume_noshow_tag(s, hb->timestamp);
++			s->no_output_tag = hb->timestamp;
++			s->input_no_output = false;
++		}
+ 		return 0;
+ 	}
+ 	if (hb->type == HFI_BUFFER_RAW) {
+@@ -109,6 +139,22 @@
+ 		uint32_t needed = s->y_stride * s->y_scanlines +
+ 		    s->uv_stride * (s->height / 2u - 1u) + row_bytes;
+ 		/* Damaged frames can be empty or short; their bytes are never copied to userland. */
++		bool noshow = (s->codec_type == IRIS_CODEC_VP9 || s->codec_type == IRIS_CODEC_AV1) &&
++		    (s->last_picture_type & HFI_PICTURE_NOSHOW) != 0;
++		s->last_picture_type = 0;
++		bool empty_raw = !data_corrupt && !noshow && returned.data_size == 0 &&
++		    (returned.flags & HFI_BUF_FW_FLAG_LAST) == 0 &&
++		    (s->codec_type == IRIS_CODEC_VP9 || s->codec_type == IRIS_CODEC_AV1);
++		if (noshow || empty_raw) {
++			returned.data_size = 0;
++			/* Only retire the caller token if the AU was explicitly marked invisible;
++			 * hidden reference sub-frames inside VP9 superframes or AV1 multi-frame TUs
++			 * recycle their RAW buffer silently while waiting for the visible sub-frame. */
++			if (!s->closing && returned.timestamp != 0 &&
++			    iris_consume_noshow_tag(s, returned.timestamp)) {
++				s->no_output_tag = returned.timestamp;
++			}
++		}
+ 		if (!data_corrupt && returned.data_size != 0 && returned.data_size < needed) return EIO;
+ 		s->raw_done[hb->index] = returned;
+ 		s->raw_state[hb->index] = data_corrupt ? IRIS_RAW_RETURNED_CORRUPT : IRIS_RAW_RETURNED;
+@@ -132,6 +178,7 @@
+ 		return 0;
+ 	case HFI_BUFFER_NON_COMV: buf = &s->intern_non_comv; break;
+ 	case HFI_BUFFER_LINE: buf = &s->intern_line; break;
++	case HFI_BUFFER_PARTIAL: buf = &s->intern_partial; break;
+ 	case HFI_BUFFER_ARP:
+ 	case HFI_BUFFER_PERSIST:
+ 		if (hb->type != (s->bitrate ? HFI_BUFFER_ARP : HFI_BUFFER_PERSIST)) return EIO;
+@@ -201,7 +248,7 @@
+ {
+ 	uint64_t dpb_bytes = (uint64_t)s->dpb_frame_size * dpb_count;
+ 	uint32_t dpb_iova = s->intern_dpb.iova;
+-	uint32_t intern_base = IRIS_IOVA_INTERNAL_BASE + (s->session_id - 1u) * IRIS_IOVA_SESSION_STRIDE;
++	uint32_t intern_base = iris_session_internal_iova(s->session_id);
+ 	if (s->dpb_frame_size == 0 || dpb_count == 0 || dpb_bytes > IRIS_IOVA_SESSION_STRIDE ||
+ 	    dpb_iova < intern_base) {
+ 		s->psc_rejected = true;
+@@ -229,7 +276,7 @@
+ 	uint32_t dpb_count = raw_target > IRIS_DPB_POOL_COUNT ? raw_target : IRIS_DPB_POOL_COUNT;
+ 	uint64_t dpb_bytes = (uint64_t)dpb_frame * dpb_count;
+ 	uint32_t dpb_iova = s->intern_dpb.iova;
+-	uint32_t intern_base = IRIS_IOVA_INTERNAL_BASE + (s->session_id - 1u) * IRIS_IOVA_SESSION_STRIDE;
++	uint32_t intern_base = iris_session_internal_iova(s->session_id);
+ 	if (raw_size == 0 || dpb_frame == 0 || dpb_bytes > IRIS_IOVA_SESSION_STRIDE ||
+ 	    (uint64_t)raw_size * raw_target > IRIS_IOVA_RAW_SESSION_STRIDE ||
+ 	    dpb_iova < intern_base) {
+@@ -254,3 +301,19 @@
+ 	s->is_10bit = true;
+ 	return iris_dma_alloc_map(&s->intern_dpb, dpb_iova, dpb_size, false) ? 0 : ENOMEM;
+ }
++
++static int
++iris_copy_plane_out(const uint8_t *src, uint32_t src_stride, uint64_t dst,
++    uint32_t dst_stride, uint32_t copy_w, uint32_t rows)
++{
++	if (dst == 0 || rows == 0) return 0;
++	if (dst_stride == src_stride) {
++		return copyout(src, (user_addr_t)dst, (size_t)(rows - 1u) * src_stride + copy_w);
++	}
++	for (uint32_t row = 0; row < rows; row++) {
++		int err = copyout(src + (size_t)row * src_stride,
++		    (user_addr_t)(dst + (uint64_t)row * dst_stride), copy_w);
++		if (err != 0) return err;
++	}
++	return 0;
++}
+--- a/bsd/dev/annibale/annibale_iris_encode.inc
++++ b/bsd/dev/annibale/annibale_iris_encode.inc
+@@ -5,7 +5,7 @@
+ 	uint32_t w = iris_align(s->width, 16u), h = iris_align(s->height, 16u);
+ 	uint32_t mb = w * h / 256u;
+ 	/* VPU35 uses the VPU33 four-pipe layout. Stage 1 has a single BIN set.
+-	 * Reserve the NON_COMV and LINE upper bounds for both orientations at 1080p. */
++	 * Reserve the NON_COMV and LINE upper bounds for both orientations up to 1920x1440. */
+ 	uint32_t sao = 64u * ((w + 32u) * (h + 32u) / 1024u) + 384u;
+ 	sizes[0] = 4u * iris_align(iris_align(w * h * 3u / 2u, 256u) + sao, 256u) + 512u;
+ 	sizes[1] = 4u * iris_align(48u * (mb + 32u), 256u) +
+@@ -38,7 +38,6 @@
+ 	    !pkt_add(&b, HFI_PROP_CROP_OFFSETS, 0, HFI_PAYLOAD_64_PACKED, raw, crop, sizeof(crop)) ||
+ 	    !pkt_add(&b, HFI_PROP_LINEAR_STRIDE_SCANLINE, 0, HFI_PAYLOAD_64_PACKED, raw, layout, sizeof(layout)) ||
+ 	    !pkt_add_u32(&b, HFI_PROP_STAGE, 0, HFI_PAYLOAD_U32, HFI_PORT_NONE, 1u) ||
+-	    !pkt_add_u32(&b, HFI_PROP_TOTAL_BITRATE, 0, HFI_PAYLOAD_U32, raw, s->bitrate) ||
+ 	    /* With B frames disabled, firmware counts only the P frames between IDRs. */
+ 	    !pkt_add_u32(&b, HFI_PROP_MAX_GOP_FRAMES, 0, HFI_PAYLOAD_U32, raw, s->key_interval - 1u) ||
+ 	    !iris_cmdq_write(&b)) return EIO;
+@@ -51,6 +50,10 @@
+ 	    !pkt_add(&b, HFI_PROP_CROP_OFFSETS, 0, HFI_PAYLOAD_64_PACKED, bs, crop, sizeof(crop)) ||
+ 	    !pkt_add_u32(&b, HFI_PROP_FRAME_RATE, 0, HFI_PAYLOAD_Q16, bs, s->fps << 16) ||
+ 	    !pkt_add_u32(&b, HFI_PROP_RATE_CONTROL, 0, HFI_PAYLOAD_U32_ENUM, bs, 1u) ||
++	    /* SM8750 sets the initial rate on BITSTREAM after the mode. RAW is for live rate changes. */
++	    !pkt_add_u32(&b, HFI_PROP_TOTAL_BITRATE, 0, HFI_PAYLOAD_U32, bs, s->bitrate) ||
++	    /* In CBR mode the peak follows the target unless the client requests a separate peak. */
++	    !pkt_add_u32(&b, HFI_PROP_TOTAL_PEAK_BITRATE, 0, HFI_PAYLOAD_U32, bs, s->bitrate) ||
+ 	    !pkt_add_u32(&b, HFI_PROP_MAX_B_FRAMES, 0, HFI_PAYLOAD_U32, bs, 0u) ||
+ 	    !pkt_add_u32(&b, HFI_PROP_SEQ_HEADER_MODE, 0, HFI_PAYLOAD_U32_ENUM, bs, 4u) ||
+ 	    !pkt_add_u32(&b, HFI_PROP_COMV_BUFFER_COUNT, 0, HFI_PAYLOAD_U32, bs, 4u) ||
+@@ -68,8 +71,11 @@
+ static int
+ iris_copy_plane(vm_offset_t dst, uint32_t stride, uint64_t src, uint32_t pitch, uint32_t width, uint32_t rows)
+ {
+-	if (pitch == stride && pitch == width)
+-		return copyin((user_addr_t)src, (void *)dst, width * rows);
++	if (rows == 0) return 0;
++	if (pitch == stride) {
++		size_t bytes = (size_t)(rows - 1u) * stride + width;
++		return copyin((user_addr_t)src, (void *)dst, bytes);
++	}
+ 	for (uint32_t i = 0; i < rows; i++) {
+ 		int err = copyin((user_addr_t)(src + (uint64_t)i * pitch), (void *)(dst + i * stride), width);
+ 		if (err != 0) return err;
+@@ -104,8 +110,10 @@
+ 	    out->iova, out->size, 0, 0)) return EIO;
+ 	s->bitstream_queued = true;
+ 	s->next_input_idx++;
++	/* HFI rate control uses the RAW input's nanosecond timeline, as in vb2_buffer.timestamp. */
++	uint64_t timestamp_ns = (uint64_t)index * 1000000000u / s->fps;
+ 	if (!iris_queue_buffer_ts(sid, HFI_PORT_RAW, HFI_BUFFER_RAW, index, in->iova,
+-	    in->size, ybytes + s->uv_stride * s->uv_scanlines, (uint64_t)index * 1000000u / s->fps, 0)) return EIO;
++	    in->size, ybytes + s->uv_stride * s->uv_scanlines, timestamp_ns, 0)) return EIO;
+ 	s->input_queued = true;
+ 	/* Neither DMA region can be reused until both matching returns arrive. */
+ 	for (unsigned i = 0; i < 2000u; i++) {
+@@ -118,7 +126,8 @@
+ 			iris_cache_clean_inval(src, s->encoded_bytes);
+ 			err = copyout(src, (user_addr_t)req->output, s->encoded_bytes);
+ 			if (err == 0) req->bytes = s->encoded_bytes;
+-			if (index < 3u) iris_say("AVC sid=%u index=%u bytes=%u\n", sid, index, req->bytes);
++			if (index < 3u) iris_say("AVC sid=%u index=%u bytes=%u target_bps=%u fps=%u timestamp_ns=%llu\n",
++			    sid, index, req->bytes, s->bitrate, s->fps, (unsigned long long)timestamp_ns);
+ 			return err;
+ 		}
+ 		if (!rc) iris_sleep_us(250u);
+--- a/bsd/dev/annibale/annibale_iris_poweroff.inc
++++ b/bsd/dev/annibale/annibale_iris_poweroff.inc
+@@ -101,3 +101,23 @@
+ 		return false;
+ 	return iris_return_collapse(VIDCC_MVS0C_GDSCR);
+ }
++
++/* What iris_power_and_clocks() switched on, once both domains are off; the bus clock and the crystal's stay (gcc-sun.c). */
++static void
++iris_clocks_down(void)
++{
++	static const uint32_t branches[] = {
++		VIDCC_MVS0_SHIFT_CBCR, VIDCC_MVS0_CBCR, VIDCC_MVS0_FREERUN_EN, VIDCC_MVS0C_SHIFT_CBCR, VIDCC_MVS0C_CBCR,
++		VIDCC_MVS0C_FREERUN_CBCR,
++	};
++
++	mmio_w32(g_iris.gcc, GCC_VIDEO_AXI1_CBCR, mmio_r32(g_iris.gcc, GCC_VIDEO_AXI1_CBCR) & ~1u);
++	mmio_w32(g_iris.gcc, GCC_VIDEO_AXI0_CBCR, mmio_r32(g_iris.gcc, GCC_VIDEO_AXI0_CBCR) & ~1u);
++	for (uint32_t i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
++		mmio_w32(g_iris.vidcc, branches[i], mmio_r32(g_iris.vidcc, branches[i]) & ~1u);
++	}
++	iris_rcgr_enable_xo(g_iris.vidcc, VIDCC_MVS0_CMD_RCGR, VIDCC_MVS0_CFG_RCGR);
++	mmio_w32(g_iris.vidcc, VIDCC_PLL0_MODE, mmio_r32(g_iris.vidcc, VIDCC_PLL0_MODE) & ~1u);
++	mmio_w32(g_iris.vidcc, VIDCC_PLL0_USER_CTL, mmio_r32(g_iris.vidcc, VIDCC_PLL0_USER_CTL) & ~7u);
++	mmio_w32(g_iris.vidcc, VIDCC_PLL0_OPMODE, 0);
++}
+--- a/bsd/dev/annibale/annibale_iris_private.h
++++ b/bsd/dev/annibale/annibale_iris_private.h
+@@ -22,6 +22,7 @@
+ #include <mach/mach_types.h>
+ #include <mach/vm_param.h>
+ #include <pexpert/pexpert.h>
++#include <sys/annibale_rest.h>
+ #include <sys/annibale_rpmh.h>
+ #include <sys/errno.h>
+ #include <sys/param.h>
+@@ -158,13 +159,16 @@
+ #define IRIS_IOVA_SFR_BASE              0x25c00000u
+ #define IRIS_IOVA_SFR_SIZE              0x00001000u
+ #define IRIS_IOVA_BITSTREAM_BASE        0x26000000u
+-#define IRIS_IOVA_BITSTREAM_STRIDE      0x01000000u
++#define IRIS_IOVA_BITSTREAM_STRIDE      0x00800000u
+ #define IRIS_IOVA_INTERNAL_BASE         0x30000000u
+ #define IRIS_IOVA_SESSION_STRIDE        0x06000000u
+-/* Keep the opening COMV mapped until firmware returns it after input PSC. */
+-#define IRIS_IOVA_PSC_COMV_BASE         (IRIS_IOVA_INTERNAL_BASE + IRIS_MAX_SESSIONS * IRIS_IOVA_SESSION_STRIDE)
+ #define IRIS_IOVA_RAW_BASE              0x60000000u
+ #define IRIS_IOVA_RAW_SESSION_STRIDE    0x03000000u
++#define IRIS_IOVA_INTERNAL_HI_BASE      0x90000000u
++/* Keep the opening COMV mapped until firmware returns it after input PSC. */
++#define IRIS_IOVA_PSC_COMV_BASE         0xc0000000u
++#define IRIS_IOVA_PSC_COMV_STRIDE       0x02000000u
++#define IRIS_IOVA_LIMIT                 0xe0000000u
+ #define IRIS_IOVA_DEV_QTIMER            0xffade000u
+ #define IRIS_PHYS_DEV_QTIMER            0x17421000ULL
+ #define IRIS_IOVA_DEV_QDSS              0xffadf000u
+@@ -214,6 +218,7 @@
+ #define HFI_PROP_COLOR_FORMAT           0x03000101u
+ #define HFI_PROP_BITSTREAM_RESOLUTION   0x03000103u
+ #define HFI_PROP_STAGE                  0x0300010au
++#define HFI_PROP_PIPE                   0x0300010bu
+ #define HFI_PROP_LINEAR_STRIDE_SCANLINE 0x03000104u
+ #define HFI_PROP_CROP_OFFSETS           0x03000105u
+ #define HFI_PROP_PROFILE                0x03000107u
+@@ -222,12 +227,14 @@
+ #define HFI_PROP_LUMA_CHROMA_BIT_DEPTH   0x0300010fu
+ #define HFI_PROP_CODED_FRAMES            0x03000120u
+ #define HFI_PROP_CABAC_SESSION           0x03000121u
++#define HFI_PROP_BUFFER_HOST_MAX_COUNT   0x03000123u
+ #define HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT 0x03000124u
+ #define HFI_PROP_PIC_ORDER_CNT_TYPE      0x03000128u
+ #define HFI_PROP_SIGNAL_COLOR_INFO       0x03000155u
+ #define HFI_PROP_DECODE_ORDER_OUTPUT     0x0300015bu
+ #define HFI_PROP_PICTURE_TYPE            0x03000162u
+ #define HFI_PROP_DEC_DEFAULT_HEADER      0x03000168u
++#define HFI_PROP_DEC_START_FROM_RAP_FRAME 0x03000169u
+ #define HFI_PROP_NO_OUTPUT               0x0300016au
+ #define HFI_PROP_OPB_ENABLE              0x03000184u
+ #define HFI_PROP_COMV_BUFFER_COUNT      0x03000193u
+@@ -235,12 +242,23 @@
+ #define HFI_PROP_FRAME_RATE             0x0300010cu
+ #define HFI_PROP_RATE_CONTROL           0x0300012au
+ #define HFI_PROP_TOTAL_BITRATE          0x0300013bu
++#define HFI_PROP_TOTAL_PEAK_BITRATE     0x0300017cu
+ #define HFI_PROP_REQUEST_SYNC_FRAME     0x03000145u
+ #define HFI_PROP_MAX_GOP_FRAMES         0x03000146u
+ #define HFI_PROP_MAX_B_FRAMES           0x03000147u
+ #define HFI_PROP_SEQ_HEADER_MODE        0x03000149u
++#define HFI_PROP_WORST_COMPRESSION_RATIO 0x03000174u
++#define HFI_PROP_WORST_COMPLEXITY_FACTOR 0x03000175u
++#define HFI_PROP_AV1_FILM_GRAIN_PRESENT 0x03000180u
++#define HFI_PROP_AV1_SUPER_BLOCK_ENABLED 0x03000181u
++#define HFI_PROP_AV1_OP_POINT           0x03000182u
++#define HFI_PROP_AV1_DRAP_CONFIG        0x03000189u
++#define HFI_PICTURE_NOSHOW              0x00000040u
+ #define HFI_PAYLOAD_Q16                 8u
+ #define HFI_CODEC_ENCODE_AVC            2u
++#define HFI_CODEC_DECODE_VP9            5u
++#define HFI_CODEC_DECODE_AV1            7u
++#define HFI_BUFFER_PARTIAL              5u
+ #define HFI_BUFFER_ARP                  9u
+ 
+ #define HFI_PAYLOAD_NONE                0u
+@@ -287,7 +305,7 @@
+ #define IRIS_RAW_RETURNED                2u
+ #define IRIS_RAW_RETURNED_CORRUPT        3u
+ 
+-#define IRIS_MAX_SESSIONS               4u
++#define IRIS_MAX_SESSIONS               16u
+ #define IRIS_RAW_POOL_COUNT             4u
+ #define IRIS_DPB_POOL_COUNT             6u
+ #define IRIS_DEC_COMV_COUNT             8u
+@@ -295,8 +313,31 @@
+ #define IRIS_RAW_POOL_MAX               16u
+ #define IRIS_MAX_WIDTH                  4096u
+ #define IRIS_MAX_HEIGHT                 4096u
+-#define IRIS_SMMU_MAX_TABLES            256u
++#define IRIS_SMMU_MAX_TABLES            1024u
+ 
++/* SM8750 Iris core macroblock budget and OPP table constants (Linux iris_platform_vpu3x.c / sm8550). */
++#define IRIS_MAX_CORE_MBPF              ((8192u * 4352u / 256u) * 2u)
++#define IRIS_MAX_CORE_MBPS              ((7680u * 4320u / 256u) * 60u)
++#define IRIS_DEFAULT_FPS                30u
++#define IRIS_MAX_FPS                    480u
++#define IRIS_VP9_MAX_MBPF               36864u
++#define IRIS_VP9_MAX_SESSIONS           6u
++#define IRIS_OPP_COUNT                  7u
++
++static inline uint32_t
++iris_session_internal_iova(uint32_t session_id)
++{
++	uint32_t slot = session_id - 1u;
++	return slot < 8u ? (IRIS_IOVA_INTERNAL_BASE + slot * IRIS_IOVA_SESSION_STRIDE)
++	                 : (IRIS_IOVA_INTERNAL_HI_BASE + (slot - 8u) * IRIS_IOVA_SESSION_STRIDE);
++}
++
++static inline uint32_t
++iris_session_psc_comv_iova(uint32_t session_id)
++{
++	return IRIS_IOVA_PSC_COMV_BASE + (session_id - 1u) * IRIS_IOVA_PSC_COMV_STRIDE;
++}
++
+ struct hfi_queue_table_header {
+ 	uint32_t version;
+ 	uint32_t size;
+@@ -421,7 +462,18 @@
+ 	uint32_t            dpb_count;
+ 	uint32_t            raw_count;
+ 	uint32_t            psc_seen;
+-	uint32_t            psc_values[11];
++	uint32_t            psc_values[13];
++	uint32_t            mbpf;
++	uint32_t            demand_fps;
++	uint32_t            max_input_bytes;
++	uint32_t            fps_counted;
++	uint64_t            fps_window_us;
++	bool                fps_measured;
++	bool                input_no_output;
++	uint8_t             noshow_head;
++	uint64_t            noshow_tags[8];
++	uint64_t            no_output_tag;
++	uint32_t            last_picture_type;
+ 	struct iris_dma_buf bitstream;
+ 	struct iris_dma_buf intern_bin;
+ 	struct iris_dma_buf intern_comv;
+@@ -430,6 +482,7 @@
+ 	struct iris_dma_buf intern_line;
+ 	struct iris_dma_buf intern_persist;
+ 	struct iris_dma_buf intern_dpb;
++	struct iris_dma_buf intern_partial;
+ 	struct iris_dma_buf raw[IRIS_RAW_POOL_MAX];
+ 	uint8_t             raw_state[IRIS_RAW_POOL_MAX];
+ 	struct hfi_buffer   raw_done[IRIS_RAW_POOL_MAX];
+@@ -469,6 +522,9 @@
+ 	uint32_t                next_header_id;
+ 	uint32_t                next_packet_id;
+ 	uint32_t                next_wire_session_id;
++	uint32_t                opp_index;
++	uint32_t                rail_opp_index;
++	bool                    pll_dirty;
+ 
+ 	struct iris_session     sessions[IRIS_MAX_SESSIONS];
+ };
+@@ -476,6 +532,7 @@
+ extern struct iris_controller g_iris;
+ 
+ void iris_sleep_us(uint32_t us);
++uint64_t iris_now_us(void);
+ void iris_cache_clean_inval(const void *addr, size_t len);
+ /* A failed allocation may retain pages (kva != 0); cleanup must succeed before reuse. */
+ bool iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, bool cached);
+@@ -483,6 +540,8 @@
+ bool iris_dma_free_unmap(struct iris_dma_buf *buf);
+ bool iris_hw_probe_firmware(void);
+ bool iris_hw_ensure_ready(void);
++bool iris_hw_set_opp(uint32_t target_opp);
++void iris_hw_rest(void);
+ 
+ bool iris_hfi_sys_init(void);
+ int  iris_hfi_session_open(struct iris_session *s);
+--- a/iokit/Kernel/MiniFramebufferFlip.inc
++++ b/iokit/Kernel/MiniFramebufferFlip.inc
+@@ -80,13 +80,14 @@
+ static struct {
+ 	vm_offset_t     mdss;
+ 	vm_offset_t     dispcc;
+-	uint32_t        ctl, pipes, flush, intf;
++	uint32_t        ctl, pipes, flush, lm_flush, intf;
+ 	uint32_t        offset[FLIP_PIPES];     /* where each pipe reads, from the start of a buffer */
+ 	uint64_t        pa[2];                  /* A, the boot framebuffer, and B */
+ 	uint8_t *       va[2];
+ 	uint32_t        bytes, slot_bytes, rows;
+ 	int             shown;                  /* the buffer the pipes were last pointed at */
+-	bool            ready, needStart, pending, drew;
++	bool            ready, needStart, pending, drew, stalled;
++	uint64_t        stall_last_kick;
+ 	int32_t         band0, band1;           /* the panel rows this frame changed */
+ 	int32_t         stale0, stale1;         /* the rows the buffer off screen lacks: what the last flip changed */
+ 	uint64_t        flips, late;
+@@ -346,14 +347,20 @@
+  * the stage keeps the picture unchanged.
+  */
+ static void
+-flip_kick(void)
++flip_kick(bool with_start = false)
+ {
+ 	int alpha;
+ 
+ 	flip_point(flip.shown);
+ 	if (dim.ready && dim.ctl == flip.ctl && (alpha = MiniIOMobileFramebufferDimShown()) >= 0) {
+ 		dim_write(alpha);
++	} else if (flip.lm_flush != 0) {
++		/* Disjoint LM flush bits make SM8750 DPU CTL service a stuck pipe-only flush even when fb_dim=0. */
++		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.lm_flush | FLIP_CTL_FLUSH_CTL);
+ 	}
++	if (with_start) {
++		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
++	}
+ }
+ 
+ static void
+@@ -408,6 +415,15 @@
+ 		}
+ 	}
+ 	flip.flush |= FLIP_CTL_FLUSH_CTL;
++	flip.lm_flush = 0;
++	{
++		uint32_t active_lm = flip_rd(FLIP_CTL(flip.ctl) + DIM_CTL_LAYER_ACTIVE) & 0xffu;
++		for (unsigned n = 0; n < DIM_LMS; n++) {
++			if (active_lm & (1u << n)) {
++				flip.lm_flush |= dimFlush[n];
++			}
++		}
++	}
+ 	flip.pa[0] = fb;
+ 	flip.pa[1] = b;
+ 	flip.va[0] = (gDpuScale != 0 && slot_bytes > bytes) ? (uint8_t *) ml_io_map_wcomb((vm_offset_t) fb, slot_bytes) : fbBase;
+@@ -701,8 +717,12 @@
+ 		return true;
+ 	}
+ 	if (!flip_taken(40000, false)) {
+-		annibale_tl("fb return: previous flush still pending\n");
+-		return false;
++		flip_kick(true);
++		if (!flip_taken(40000, false)) {
++			annibale_tl("fb return: previous flush still pending (ctl%u flush=%08x)\n",
++			    flip.ctl, flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH));
++			return false;
++		}
+ 	}
+ 	bool scaled = flip_dpu_scale_restore(false);
+ 	if (!scaled && flip.shown == 1) {
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -819,19 +819,87 @@
+ 	}
+ 	copy_began = began;
+ 	IOLockLock(fLock);
+-	uint8_t * target;
+-	while ((target = flip_target(fBase)) == NULL) {
+-		bool refresh_failed = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0;
+-		IOLockUnlock(fLock);
+-		IOLockLock(fSwapLock);
+-		if (refresh_failed || fSwapsWaiting > 1) {
++	uint8_t * target = NULL;
++	bool flipFallback = false;
++	if (flip.ready && flip.stalled) {
++		if (!flip_resume_probe("swap")) {
++			IOLockUnlock(fLock);
++			IOLockLock(fSwapLock);
+ 			fStatLost++;
+ 			finishSwapLocked();
+ 			IOLockUnlock(fSwapLock);
+ 			return;
+ 		}
+-		IOLockUnlock(fSwapLock);
+-		IOLockLock(fLock);
++		if (!flip.pending || flip_taken(0, false)) {
++			flip.pending = false;
++			flip.stalled = false;
++			annibale_tl("fb flip: swap %u recovered from live fallback at %llu us\n",
++			    swap_id, micros(mach_absolute_time()));
++			target = flip.va[flip.shown ^ 1];
++		} else {
++			uint64_t nowStall = mach_absolute_time();
++			if (flip.stall_last_kick == 0 || micros(nowStall - flip.stall_last_kick) >= 1000000ULL) {
++				flip.stall_last_kick = nowStall;
++				flip_kick(true);
++				if (flip_taken(20000, true)) {
++					flip.pending = false;
++					flip.stalled = false;
++					annibale_tl("fb flip: swap %u recovered via periodic kick at %llu us\n",
++					    swap_id, micros(mach_absolute_time()));
++					target = flip.va[flip.shown ^ 1];
++				}
++			}
++			if (target == NULL) {
++				target = flip.va[flip.shown];
++				flipFallback = true;
++				fRowHashRows = 0;
++				flip.stale0 = 0;
++				flip.stale1 = (int32_t) flip.rows;
++			}
++		}
++	} else {
++		target = flip_target(fBase);
++		if (target == NULL) {
++			for (unsigned kick = 1; kick <= 4 && target == NULL; kick++) {
++				if (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0) {
++					IOLockUnlock(fLock);
++					IOLockLock(fSwapLock);
++					fStatLost++;
++					finishSwapLocked();
++					IOLockUnlock(fSwapLock);
++					return;
++				}
++				uint32_t c = FLIP_CTL(flip.ctl);
++				if (kick == 1) {
++					annibale_tl("fb flip: swap %u stall (>40ms) ctl%u flush=%08x lm=%#x intf_f=%u auto=%08x; kicking\n",
++					    swap_id, flip.ctl, flip_rd(c + FLIP_CTL_FLUSH), flip.lm_flush,
++					    flip.intf >= 1 && flip.intf <= 2 ? flip_rd(FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT) : 0u,
++					    flip.intf >= 1 && flip.intf <= 2 ? flip_rd(FLIP_INTF(flip.intf) + FLIP_INTF_AUTOREFRESH) : 0u);
++				}
++				flip_kick(kick >= 2);
++				target = flip_target(fBase);
++				if (target != NULL) {
++					annibale_tl("fb flip: swap %u recovered after %u kick(s) at %llu us\n",
++					    swap_id, kick, micros(mach_absolute_time()));
++					break;
++				}
++			}
++			if (target == NULL) {
++				uint32_t c = FLIP_CTL(flip.ctl);
++				flip.stalled = true;
++				flip.stall_last_kick = mach_absolute_time();
++				annibale_tl("fb flip: swap %u ctl%u still pending (flush=%08x intf_f=%u tear=%08x auto=%08x); live fallback\n",
++				    swap_id, flip.ctl, flip_rd(c + FLIP_CTL_FLUSH),
++				    flip.intf >= 1 && flip.intf <= 2 ? flip_rd(FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT) : 0u,
++				    flip.intf >= 1 && flip.intf <= 2 ? flip_rd(FLIP_INTF(flip.intf) + FLIP_INTF_TEAR_COUNT) : 0u,
++				    flip.intf >= 1 && flip.intf <= 2 ? flip_rd(FLIP_INTF(flip.intf) + FLIP_INTF_AUTOREFRESH) : 0u);
++				target = flip.va[flip.shown];
++				flipFallback = true;
++				fRowHashRows = 0;
++				flip.stale0 = 0;
++				flip.stale1 = (int32_t) flip.rows;
++			}
++		}
+ 	}
+ 	fBase = target;
+ 	report = fSwapsShown < 8;
+@@ -857,7 +925,13 @@
+ 	overlayAfterLayers();
+ 	source_end = source_tl ? mach_absolute_time() : 0;
+ 	drew_panel = flip.ready ? flip.drew : (layers != 0 || cleared_black);
+-	flip_present(swap_id);
++	if (flipFallback) {
++		flip.band0 = INT32_MAX;
++		flip.band1 = INT32_MIN;
++		flip.drew = false;
++	} else {
++		flip_present(swap_id);
++	}
+ 	drawn = mach_absolute_time();
+ 	/*
+ 	 * What a black window is made of, for the batch 8 evidence gap: a surface is on the panel
+--- a/bsd/sys/annibale_rest.h
++++ b/bsd/sys/annibale_rest.h
+@@ -0,0 +1,38 @@
++#ifndef _SYS_ANNIBALE_REST_H_
++#define _SYS_ANNIBALE_REST_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum annibale_busy {
++	ANNIBALE_BUSY_DISPLAY,
++	ANNIBALE_BUSY_GPU,
++	ANNIBALE_BUSY_CAMERA,
++	ANNIBALE_BUSY_VIDEO,
++	ANNIBALE_BUSY_PCIE,
++	ANNIBALE_BUSY_SPEAKER,
++	ANNIBALE_BUSY_MICROPHONE,
++	ANNIBALE_BUSY_IPA,
++	ANNIBALE_BUSY_BLUETOOTH,
++	ANNIBALE_BUSY_SOCCP,
++	ANNIBALE_BUSY_MODEM,
++	ANNIBALE_BUSY_INFRARED,
++	ANNIBALE_BUSY_NFC,
++	ANNIBALE_BUSY_STORAGE,
++	ANNIBALE_BUSY_CABLE,
++	ANNIBALE_BUSY_VOTES,
++	ANNIBALE_BUSY_KINDS
++};
++
++void annibale_busy(enum annibale_busy who, bool busy);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _SYS_ANNIBALE_REST_H_ */
+--- a/bsd/dev/annibale/annibale_apps_smmu.c
++++ b/bsd/dev/annibale/annibale_apps_smmu.c
+@@ -0,0 +1,17 @@
++#include <kern/locks.h>
++#include "annibale_apps_smmu_private.h"
++
++static LCK_GRP_DECLARE(apps_smmu_group, "annibale-apps-smmu");
++static LCK_MTX_DECLARE(apps_smmu_lock, &apps_smmu_group);
++
++void
++annibale_apps_smmu_lock(void)
++{
++	lck_mtx_lock(&apps_smmu_lock);
++}
++
++void
++annibale_apps_smmu_unlock(void)
++{
++	lck_mtx_unlock(&apps_smmu_lock);
++}
+--- a/bsd/dev/annibale/annibale_apps_smmu_private.h
++++ b/bsd/dev/annibale/annibale_apps_smmu_private.h
+@@ -0,0 +1,24 @@
++#ifndef _ANNIBALE_APPS_SMMU_PRIVATE_H_
++#define _ANNIBALE_APPS_SMMU_PRIVATE_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Normal threads take the route mutex inside their own driver locks.
++ * Prepare allocations and clocks before taking it. Loader return has
++ * already stopped the other CPUs and uses the existing lockless cleanup.
++ */
++void annibale_apps_smmu_lock(void);
++void annibale_apps_smmu_unlock(void);
++
++/* A device's stream sent past stage 1, in the bank the audio DSP's streams share (annibale_audio_smmu.inc). */
++bool annibale_apps_smmu_bypass(uint16_t stream);
++
++/* Read under the route mutex. This bank remains assigned on camera close. */
++bool annibale_camera_smmu_bank_retained(uint32_t bank);
++
++/* The PCIe startup scan supplies SMRs it already read from the apps SMMU. */
++#define ANNIBALE_APPS_SMMU_MAX_SMRS 128u
++void annibale_dpa_record_smrs(const uint32_t *smrs, uint32_t count);
++
++#endif
+--- a/bsd/dev/annibale/annibale_iris_codecs.inc
++++ b/bsd/dev/annibale/annibale_iris_codecs.inc
+@@ -0,0 +1,303 @@
++/*
++ * SM8750 Iris VPU 3.5 VP9 and AV1 internal buffer sizing (included by
++ * annibale_iris_hfi.c). Formulas match Linux iris_vpu_buffer.c (4 VPP pipes).
++ */
++static inline uint64_t
++iris_align64(uint64_t v, uint64_t a)
++{
++	return (v + a - 1ULL) & ~(a - 1ULL);
++}
++
++static inline uint64_t
++iris_max64(uint64_t a, uint64_t b)
++{
++	return a > b ? a : b;
++}
++
++static uint32_t
++iris_av1_ibc_size(uint32_t w, uint32_t h)
++{
++	uint64_t half_h = ((uint64_t)h + 1ULL) >> 1;
++	uint64_t ibc8 =
++	    iris_align64(iris_align64(w, 128u) * iris_align64(h, 32u), 4096u) +
++	    iris_align64(iris_align64(w, 128u) * iris_align64(half_h, 32u), 4096u) +
++	    iris_align64(iris_align64(((uint64_t)w + 31u) / 32u, 64u) *
++	        iris_align64(((uint64_t)h + 7u) / 8u, 16u), 4096u) +
++	    iris_align64(iris_align64(((((uint64_t)w + 1u) >> 1) + 15u) / 16u, 64u) *
++	        iris_align64((half_h + 7u) / 8u, 16u), 4096u);
++	uint64_t y_stride10 = iris_align64(iris_align64(w, 192u) * 4ULL / 3ULL, 256u);
++	uint64_t ibc10 =
++	    iris_align64(y_stride10 * iris_align64(h, 16u), 4096u) +
++	    iris_align64(y_stride10 * iris_align64(half_h, 16u), 4096u) +
++	    iris_align64(iris_align64(((uint64_t)w + 47u) / 48u, 64u) *
++	        iris_align64(((uint64_t)h + 3u) / 4u, 16u), 4096u) +
++	    iris_align64(iris_align64(((((uint64_t)w + 1u) >> 1) + 23u) / 24u, 64u) *
++	        iris_align64((half_h + 3u) / 4u, 16u), 4096u);
++	return (uint32_t)iris_align64(iris_max64(ibc8, ibc10), 65536u);
++}
++
++static uint32_t
++iris_av1_comv_size(uint32_t w, uint32_t h, uint32_t count)
++{
++	uint64_t lcu64 = (((uint64_t)w + 63u) / 64u) * (((uint64_t)h + 63u) / 64u) * 512ULL;
++	uint64_t lcu128 = (((uint64_t)w + 127u) / 128u) * (((uint64_t)h + 127u) / 128u) * 2816ULL;
++	uint64_t frame = 2ULL * iris_align64(iris_max64(lcu64, lcu128), 256u);
++	return (uint32_t)iris_align64(frame * count, 65536u);
++}
++
++static void
++iris_vp9_sizes(uint32_t w, uint32_t h, uint32_t yuv, uint32_t vpss, uint32_t sizes[6])
++{
++	uint64_t bin = (iris_align64(yuv / 4u, 256u) + iris_align64((yuv * 3u) / 4u, 256u)) * 4ULL;
++	uint64_t fe_left = iris_max64((((uint64_t)h + 15u) >> 4) * 64u,
++	    iris_max64((((uint64_t)h + 31u) >> 5) * 64u, (((uint64_t)h + 63u) >> 6) * 64u));
++	uint64_t se_left = iris_max64((((uint64_t)h + 15u) >> 4) * 16u,
++	    iris_max64((((uint64_t)h + 31u) >> 5) * 16u, (((uint64_t)h + 63u) >> 6) * 16u));
++	uint64_t w64 = iris_align64(iris_align64(w, 8u), 64u);
++	uint64_t fe_top_ctrl = (iris_align64(w, 64u) + 8u) * 20u;
++	uint64_t se_top_ctrl = (((uint64_t)w + 15u) >> 4) * 64u;
++	uint64_t vsp_top = ((w64 >> 6) * 64u * 8u) + 256u;
++	uint64_t recon_meta = iris_align64((iris_align64(h, 8u) / 2u) * 64u, 32u);
++	uint64_t pe_top = (w64 >> 6) * 176u;
++	uint64_t fe_top = (w64 + 8u) * 20u;
++	uint64_t qp = (((uint64_t)w + 63u) / 64u) * (((uint64_t)h + 63u) / 64u) * 128u;
++	uint64_t line = iris_align64(fe_left, 256u) * 4u + iris_align64(se_left, 256u) * 4u +
++	    iris_align64(vsp_top, 256u) + iris_align64(fe_top_ctrl, 256u) +
++	    2u * iris_align64(recon_meta, 256u) + iris_align64(se_top_ctrl, 256u) +
++	    iris_align64(pe_top, 256u) + iris_align64(fe_top, 256u) + iris_align64(qp, 256u) +
++	    vpss + 4096u;
++	uint64_t vp9_comv = ((8192ULL + 63ULL) >> 6) * ((4320ULL + 63ULL) >> 6) * 8ULL * 8ULL * 2ULL * 8ULL;
++	uint64_t persist = iris_align64(36u * 3840u, 256u) + iris_align64(vp9_comv, 256u) +
++	    iris_align64(34u, 256u) + iris_align64(3u * 128u, 256u) +
++	    iris_align64(32u * iris_align64(32u * 16u, 32u), 256u) +
++	    iris_align64(32u * 6144u, 256u) + 4096u;
++	sizes[0] = (uint32_t)iris_align64(bin, 65536u);
++	sizes[1] = 0u; /* VP9 keeps COMV in persist */
++	sizes[2] = 0u; /* VP9 does not use NON_COMV */
++	sizes[3] = (uint32_t)iris_align64(line, 65536u);
++	sizes[4] = (uint32_t)iris_align64(persist, 65536u);
++}
++
++static void
++iris_av1_sizes(uint32_t w, uint32_t h, uint32_t yuv, uint32_t vpss, uint32_t sizes[6])
++{
++	uint64_t bin = (iris_align64((yuv * 2u) / 4u, 256u) * 2u) * 4ULL;
++	uint64_t w128 = iris_align64(w, 128u), h128 = iris_align64(h, 128u);
++	uint64_t fe_top_data = w128 * 20u + (w128 / 2u) * 24u;
++	uint64_t fe_left_data =
++	    32u * (h128 + (h128 / 64u) * 16u) + 16u * (h128 / 2u + (h128 / 64u) * 8u) * 2u +
++	    24u * (h128 + (h128 / 64u) * 16u) + 24u * (h128 / 2u + (h128 / 64u) * 12u) * 2u +
++	    24u * (h128 + (h128 / 64u) * 16u) + 16u * (h128 + (h128 / 64u) * 16u) +
++	    16u * (h128 / 2u + (h128 / 64u) * 12u) * 2u;
++	uint64_t fe_top_ctrl = 10u * (((uint64_t)w + 63u) / 64u) * 16u;
++	uint64_t fe_left_ctrl = 16u * (h128 / 16u + h128 / 64u) + 3u * 16u * (h128 / 64u);
++	uint64_t se_top_ctrl = (((uint64_t)w + 7u) / 8u) * 16u;
++	uint64_t se_left_ctrl = iris_max64((((uint64_t)h + 15u) / 16u) * 16u,
++	    iris_max64((((uint64_t)h + 31u) / 32u) * 16u, (((uint64_t)h + 63u) / 64u) * 16u));
++	uint64_t pe_top = iris_max64((((uint64_t)w + 15u) / 16u) * 96u,
++	    iris_max64((((uint64_t)w + 31u) / 32u) * 192u, (((uint64_t)w + 63u) / 64u) * 384u));
++	uint64_t vsp_top = iris_max64((((uint64_t)w + 63u) / 64u) * 1280u,
++	    (((uint64_t)w + 127u) / 128u) * 2304u);
++	uint64_t recon_meta = (iris_align64(h, 8u) / 2u) * 64u;
++	uint64_t qp = (((uint64_t)w + 63u) / 64u) * (((uint64_t)h + 63u) / 64u) * 128u;
++	uint64_t opbwr8 = (((iris_align64(w, 128u) + 31u) / 32u) + 63u) * 256u;
++	uint64_t opbwr10 = (((iris_align64(w, 256u) + 47u) / 48u) + 63u) * 256u;
++	uint64_t line_core =
++	    iris_align64(fe_top_data, 256u) + iris_align64(fe_top_ctrl, 256u) +
++	    iris_align64(fe_left_data, 256u) * 4u + iris_align64(fe_left_ctrl, 256u) * 4u +
++	    iris_align64(se_left_ctrl, 256u) * 4u + iris_align64(se_top_ctrl, 256u) +
++	    iris_align64(pe_top, 256u) + iris_align64(vsp_top, 256u) +
++	    iris_align64(recon_meta, 256u) * 2u + iris_align64(qp, 256u);
++	line_core = iris_align64(line_core + iris_max64(opbwr8, opbwr10), 256u);
++	uint64_t line = iris_align64((line_core + vpss) * 2u, 256u);
++	uint64_t persist = iris_align64(768u * 2u + 512u + 16u * (65536u + 3328u) +
++	    16u * (1280u + 2u * 22784u) + 4096u + 512u * 16u, 256u);
++	sizes[0] = (uint32_t)iris_align64(bin, 65536u);
++	sizes[1] = iris_av1_comv_size(w, h, 11u);
++	sizes[2] = 0u; /* AV1 does not use NON_COMV */
++	sizes[3] = (uint32_t)iris_align64(line, 65536u);
++	sizes[4] = (uint32_t)iris_align64(persist, 65536u);
++}
++
++enum {
++	PSC_RES, PSC_CROP_LT, PSC_CROP_RB, PSC_DEPTH, PSC_CODED, PSC_MIN_COUNT,
++	PSC_POC, PSC_PROFILE, PSC_LEVEL, PSC_TIER, PSC_COLOR, PSC_AV1_FG, PSC_AV1_SB
++};
++
++static int
++iris_psc_index(uint32_t type)
++{
++	switch (type) {
++	case HFI_PROP_BITSTREAM_RESOLUTION: return PSC_RES;
++	case HFI_PROP_CROP_OFFSETS: return PSC_CROP_LT;
++	case HFI_PROP_LUMA_CHROMA_BIT_DEPTH: return PSC_DEPTH;
++	case HFI_PROP_CODED_FRAMES: return PSC_CODED;
++	case HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT: return PSC_MIN_COUNT;
++	case HFI_PROP_PIC_ORDER_CNT_TYPE: return PSC_POC;
++	case HFI_PROP_PROFILE: return PSC_PROFILE;
++	case HFI_PROP_LEVEL: return PSC_LEVEL;
++	case HFI_PROP_TIER: return PSC_TIER;
++	case HFI_PROP_SIGNAL_COLOR_INFO: return PSC_COLOR;
++	case HFI_PROP_AV1_FILM_GRAIN_PRESENT: return PSC_AV1_FG;
++	case HFI_PROP_AV1_SUPER_BLOCK_ENABLED: return PSC_AV1_SB;
++	default: return -1;
++	}
++}
++
++static void
++iris_h264_sizes(uint32_t w, uint32_t h, uint32_t mw, uint32_t mh, uint32_t meta,
++    uint32_t qp, uint32_t vpss, uint32_t sizes[6])
++{
++	uint32_t slices = iris_align(h, 32u) / 16u * 48u;
++	if (slices > 1800u) slices = 1800u;
++	uint32_t non_comv = iris_align(slices * 128u, 256u) + iris_align(slices * 512u, 256u) + 32u * 2048u;
++	uint32_t line = iris_align(640u * iris_align(w, 16u) * 3u, 256u) +
++	    iris_align(64u * mw, 256u) + iris_align(64u * mh, 256u) * 4u +
++	    iris_align(16u * mw, 256u) + iris_align(16u * mh, 256u) * 4u +
++	    iris_align(384u * mw, 256u) + iris_align(128u * mw, 256u) + 2u * meta + qp;
++	uint32_t persist = (256u + 32u) * 512u + 3328u * 66u + 32u * 4096u;
++	sizes[2] = iris_align(non_comv, 65536u);
++	sizes[3] = iris_align(line + vpss, 65536u);
++	sizes[4] = iris_align(persist, 65536u);
++}
++
++static void
++iris_hevc_sizes(uint32_t w, uint32_t h, uint32_t mw, uint32_t meta, uint32_t qp,
++    uint32_t vpss, uint32_t sizes[6])
++{
++	uint32_t lcw = iris_align(w, 64u) / 16u, lch = iris_align(h, 64u) / 16u;
++	uint32_t slices = iris_align(lcw * lch * 32u, 256u);
++	if (slices > 3601u) slices = 3601u;
++	uint32_t vpp = 2u * iris_align(slices, 4u) * 256u;
++	if (vpp > 0x100000u) vpp = 0x100000u;
++	uint32_t non_comv = iris_align(2u * slices * 64u, 256u) + iris_align(vpp, 256u) +
++	    iris_align(32u * 20u * 22u * 4u, 256u) + iris_align(4u * lcw * lch, 256u) +
++	    32u * 2048u + 4096u;
++	uint32_t line = iris_align(640u * (iris_align(w, 64u) + 8u) * 2u, 256u) +
++	    iris_align(64u * lcw, 256u) + iris_align(64u * lch, 256u) * 4u +
++	    iris_align(((h + 63u) / 8u) * 16u, 256u) * 4u + iris_align(128u * mw, 256u) +
++	    iris_align(384u * mw, 256u) + iris_align(((w + 63u) / 64u) * 128u, 256u) +
++	    iris_align(((h + 63u) / 64u) * 128u, 256u) * 4u + 4u * meta + qp;
++	uint32_t persist = 100u * 1024u + 48u * 3072u + (128u * 32u + 1u) * 4u + 32u * 4096u;
++	sizes[2] = iris_align(non_comv, 65536u);
++	sizes[3] = iris_align(line + vpss, 65536u);
++	sizes[4] = iris_align(persist, 65536u);
++}
++
++static const uint32_t iris_avc_change[] = {
++	HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
++	HFI_PROP_CODED_FRAMES, HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PROP_PIC_ORDER_CNT_TYPE,
++	HFI_PROP_PROFILE, HFI_PROP_LEVEL, HFI_PROP_SIGNAL_COLOR_INFO
++};
++static const uint32_t iris_hevc_change[] = {
++	HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
++	HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PROP_PROFILE, HFI_PROP_LEVEL,
++	HFI_PROP_TIER, HFI_PROP_SIGNAL_COLOR_INFO
++};
++static const uint32_t iris_vp9_change[] = {
++	HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
++	HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PROP_PROFILE, HFI_PROP_LEVEL,
++	HFI_PROP_SIGNAL_COLOR_INFO
++};
++static const uint32_t iris_av1_change[] = {
++	HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
++	HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PROP_PROFILE, HFI_PROP_LEVEL,
++	HFI_PROP_TIER, HFI_PROP_SIGNAL_COLOR_INFO,
++	HFI_PROP_AV1_FILM_GRAIN_PRESENT, HFI_PROP_AV1_SUPER_BLOCK_ENABLED
++};
++
++static const uint32_t *
++iris_psc_props_for_codec(uint32_t codec_type, uint32_t *count_out)
++{
++	switch (codec_type) {
++	case IRIS_CODEC_H264: *count_out = 9u; return iris_avc_change;
++	case IRIS_CODEC_VP9:  *count_out = 7u; return iris_vp9_change;
++	case IRIS_CODEC_AV1:  *count_out = 10u; return iris_av1_change;
++	default:              *count_out = 8u; return iris_hevc_change;
++	}
++}
++
++static uint32_t
++iris_codec_hfi_id(uint32_t codec_type)
++{
++	switch (codec_type) {
++	case IRIS_CODEC_H264: return HFI_CODEC_DECODE_AVC;
++	case IRIS_CODEC_HEVC: return HFI_CODEC_DECODE_HEVC;
++	case IRIS_CODEC_VP9:  return HFI_CODEC_DECODE_VP9;
++	case IRIS_CODEC_AV1:  return HFI_CODEC_DECODE_AV1;
++	default:              return 0u;
++	}
++}
++
++static uint32_t
++iris_codec_min_output(uint32_t codec_type)
++{
++	switch (codec_type) {
++	case IRIS_CODEC_VP9: return 9u;
++	case IRIS_CODEC_AV1: return 11u;
++	default:             return 4u;
++	}
++}
++
++static void
++iris_seed_psc_defaults(struct iris_session *s)
++{
++	s->psc_seen = 0;
++	memset(s->psc_values, 0, sizeof(s->psc_values));
++	if (s->codec_type == IRIS_CODEC_VP9 || s->codec_type == IRIS_CODEC_AV1) {
++		s->psc_values[PSC_DEPTH] = 0x00080008u;
++		s->psc_values[PSC_LEVEL] = s->codec_type == IRIS_CODEC_VP9 ? 11u : 15u;
++		s->psc_values[PSC_COLOR] = 0x14000003u;
++	}
++}
++
++/*
++ * SM8750 Iris VPU 3.5 requires AV1 static properties (DRAP_CONFIG, OP_POINT,
++ * FILM_GRAIN_PRESENT, SUPER_BLOCK_ENABLED) and standard input/output seeds
++ * before HFI_CMD_START(HFI_PORT_BITSTREAM); H.264/HEVC keep their existing sequence.
++ */
++static bool
++iris_publish_vp9_av1_open_props(const struct iris_session *s)
++{
++	if (s->codec_type != IRIS_CODEC_VP9 && s->codec_type != IRIS_CODEC_AV1) {
++		return true;
++	}
++	uint32_t level = s->codec_type == IRIS_CODEC_VP9 ? 11u : 15u;
++	uint32_t crop[2] = { 0u, 0u };
++	struct iris_pkt_buf b;
++	pkt_begin(&b, s->wire_session_id);
++	bool ok =
++	    pkt_add(&b, HFI_PROP_CROP_OFFSETS, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_64_PACKED,
++	        HFI_PORT_BITSTREAM, crop, sizeof(crop)) &&
++	    pkt_add_u32(&b, HFI_PROP_LUMA_CHROMA_BIT_DEPTH, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,
++	        HFI_PORT_BITSTREAM, 0x00080008u) &&
++	    pkt_add_u32(&b, HFI_PROP_PROFILE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM,
++	        HFI_PORT_BITSTREAM, 0u) &&
++	    pkt_add_u32(&b, HFI_PROP_LEVEL, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM,
++	        HFI_PORT_BITSTREAM, level) &&
++	    pkt_add_u32(&b, HFI_PROP_SIGNAL_COLOR_INFO, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_32_PACKED,
++	        HFI_PORT_BITSTREAM, 0x14000003u) &&
++	    pkt_add_u32(&b, HFI_PROP_PROFILE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM,
++	        HFI_PORT_RAW, 0u) &&
++	    pkt_add_u32(&b, HFI_PROP_LEVEL, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM,
++	        HFI_PORT_RAW, level) &&
++	    pkt_add_u32(&b, HFI_PROP_DEC_START_FROM_RAP_FRAME, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,
++	        HFI_PORT_BITSTREAM, 1u) &&
++	    pkt_add_u32(&b, HFI_PROP_BUFFER_HOST_MAX_COUNT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,
++	        HFI_PORT_BITSTREAM, 64u) &&
++	    pkt_add_u32(&b, HFI_PROP_PIPE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,
++	        HFI_PORT_NONE, 4u);
++	if (ok && s->codec_type == IRIS_CODEC_AV1) {
++		ok = pkt_add_u32(&b, HFI_PROP_TIER, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM,
++		        HFI_PORT_BITSTREAM, 0u) &&
++		    pkt_add_u32(&b, HFI_PROP_AV1_FILM_GRAIN_PRESENT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM,
++		        HFI_PORT_BITSTREAM, 0u) &&
++		    pkt_add_u32(&b, HFI_PROP_AV1_SUPER_BLOCK_ENABLED, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM,
++		        HFI_PORT_BITSTREAM, 0u) &&
++		    pkt_add_u32(&b, HFI_PROP_AV1_DRAP_CONFIG, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,
++		        HFI_PORT_BITSTREAM, 0u) &&
++		    pkt_add_u32(&b, HFI_PROP_AV1_OP_POINT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,
++		        HFI_PORT_BITSTREAM, 0u);
++	}
++	return ok && iris_cmdq_write(&b);
++}
+--- a/bsd/dev/annibale/annibale_iris_budget.inc
++++ b/bsd/dev/annibale/annibale_iris_budget.inc
+@@ -0,0 +1,215 @@
++/*
++ * Unified SM8750 Iris VPU 3.5 codec capability table, macroblock-rate admission
++ * budget, and 7-OPP workload frequency selection (included by annibale_iris.c).
++ *
++ * Limits follow Linux drivers/media/platform/qcom/iris/ (iris_platform_vpu3x.c,
++ * iris_platform_sm8550.h, iris_utils.c, iris_power.c) and SM8750 vendor codec
++ * capabilities: up to 16 concurrent sessions, core load within 2 x 8K frames
++ * (278,528 MB/frame) and 8K60 (7,776,000 MB/s), VP9 capped at 4096 / 36,864 MB
++ * and 6 concurrent instances.
++ */
++struct iris_codec_caps {
++	uint32_t codec_type;
++	bool     is_encoder;
++	uint32_t min_width;
++	uint32_t min_height;
++	uint32_t max_width;
++	uint32_t max_height;
++	uint32_t max_mbpf;
++	uint32_t max_sessions;
++	uint32_t default_min_output;
++};
++
++static const struct iris_codec_caps g_iris_codec_caps[] = {
++	{ IRIS_CODEC_H264, false, IRIS_MIN_DIM, IRIS_MIN_DIM, IRIS_MAX_WIDTH, IRIS_MAX_HEIGHT,
++	  139264u, IRIS_MAX_SESSIONS, 4u },
++	{ IRIS_CODEC_HEVC, false, IRIS_MIN_DIM, IRIS_MIN_DIM, IRIS_MAX_WIDTH, IRIS_MAX_HEIGHT,
++	  139264u, IRIS_MAX_SESSIONS, 4u },
++	{ IRIS_CODEC_VP9,  false, IRIS_MIN_DIM, IRIS_MIN_DIM, IRIS_MAX_WIDTH, IRIS_MAX_HEIGHT,
++	  IRIS_VP9_MAX_MBPF, IRIS_VP9_MAX_SESSIONS, 9u },
++	{ IRIS_CODEC_AV1,  false, IRIS_MIN_DIM, IRIS_MIN_DIM, IRIS_MAX_WIDTH, IRIS_MAX_HEIGHT,
++	  139264u, IRIS_MAX_SESSIONS, 11u },
++	{ IRIS_CODEC_H264, true,  IRIS_MIN_DIM, IRIS_MIN_DIM, 1920u,          1920u,
++	  (1920u * 1440u) / 256u, IRIS_MAX_SESSIONS, 1u },
++};
++
++static const struct iris_codec_caps *
++iris_find_codec_caps(uint32_t codec_type, bool is_encoder)
++{
++	for (uint32_t i = 0; i < sizeof(g_iris_codec_caps) / sizeof(g_iris_codec_caps[0]); i++) {
++		if (g_iris_codec_caps[i].codec_type == codec_type &&
++		    g_iris_codec_caps[i].is_encoder == is_encoder) {
++			return &g_iris_codec_caps[i];
++		}
++	}
++	return NULL;
++}
++
++static inline uint32_t
++iris_calc_mbpf(uint32_t width, uint32_t height)
++{
++	return ((width + 15u) / 16u) * ((height + 15u) / 16u);
++}
++
++static int
++iris_validate_open_caps(const struct iris_session_params *params, const struct iris_encoder_params *enc,
++    const struct iris_codec_caps **caps_out)
++{
++	bool is_enc = (enc != NULL);
++	const struct iris_codec_caps *caps = iris_find_codec_caps(params->codec_type, is_enc);
++	if (caps == NULL) {
++		return EINVAL;
++	}
++	if (params->width < caps->min_width || params->width > caps->max_width ||
++	    params->height < caps->min_height || params->height > caps->max_height) {
++		return EINVAL;
++	}
++	if (iris_calc_mbpf(params->width, params->height) > caps->max_mbpf) {
++		return EINVAL;
++	}
++	if (is_enc) {
++		if (((params->width | params->height) & 1u) != 0 ||
++		    (uint64_t)params->width * params->height > IRIS_AVC_MAX_PIXELS ||
++		    enc->fps == 0 || enc->fps > 60u ||
++		    enc->bitrate < IRIS_AVC_MIN_BITRATE || enc->bitrate > 50000000u ||
++		    enc->key_interval == 0 || enc->key_interval > IRIS_AVC_MAX_INTERVAL) {
++			return EINVAL;
++		}
++	}
++	if (caps_out != NULL) {
++		*caps_out = caps;
++	}
++	return 0;
++}
++
++static uint64_t
++iris_session_admitted_mbps(const struct iris_session *s)
++{
++	uint32_t rate = (!s->bitrate && !s->fps_measured) ? IRIS_DEFAULT_FPS : s->demand_fps;
++	return (uint64_t)s->mbpf * rate;
++}
++
++static int
++iris_budget_admit(const struct iris_codec_caps *caps, uint32_t width, uint32_t height, uint32_t enc_fps)
++{
++	uint32_t new_mbpf = iris_calc_mbpf(width, height);
++	uint64_t new_mbps = (uint64_t)new_mbpf * (enc_fps != 0 ? enc_fps : IRIS_DEFAULT_FPS);
++	uint32_t active_total = 0;
++	uint32_t same_kind = 0;
++	uint64_t total_mbpf = new_mbpf;
++	uint64_t total_mbps = new_mbps;
++
++	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
++		const struct iris_session *s = &g_iris.sessions[i];
++		if (!s->active) {
++			continue;
++		}
++		active_total++;
++		if (s->codec_type == caps->codec_type && ((s->bitrate != 0) == caps->is_encoder)) {
++			same_kind++;
++		}
++		total_mbpf += s->mbpf;
++		total_mbps += iris_session_admitted_mbps(s);
++	}
++	if (active_total >= IRIS_MAX_SESSIONS || same_kind >= caps->max_sessions ||
++	    total_mbpf > IRIS_MAX_CORE_MBPF || total_mbps > IRIS_MAX_CORE_MBPS) {
++		return EBUSY;
++	}
++	return 0;
++}
++
++/*
++ * Linux iris_vpu3x_vpu4x_calculate_frequency() in Hz for SM8750 (4 VPP pipes, stage 1).
++ */
++static uint64_t
++iris_session_cycles(const struct iris_session *s)
++{
++	const uint64_t rate = s->demand_fps ? s->demand_fps : IRIS_DEFAULT_FPS;
++	const uint64_t mbps = (uint64_t)s->mbpf * rate;
++	uint64_t vpp = mbps * 200ULL / 4ULL;
++	const uint64_t fw_vpp = rate * 66234ULL;
++	vpp += (vpp / 20ULL > fw_vpp) ? (vpp / 20ULL) : fw_vpp;
++	vpp += vpp * 59ULL / 1000ULL;
++	uint64_t vsp = rate * (uint64_t)s->max_input_bytes * 8ULL / 2ULL;
++	vsp = vsp * 21ULL / 20ULL;
++	/* K90 runs synchronous low-latency HFI_PROP_STAGE = 1. */
++	vsp *= 3ULL;
++	const uint64_t fw = rate * 489583ULL;
++	uint64_t most = vpp > vsp ? vpp : vsp;
++	return most > fw ? most : fw;
++}
++
++static uint64_t
++iris_budget_total_cycles(void)
++{
++	uint64_t sum = 0;
++	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
++		if (g_iris.sessions[i].active) {
++			sum += iris_session_cycles(&g_iris.sessions[i]);
++		}
++	}
++	return sum;
++}
++
++/* SM8750 Iris VPU 3.5 OPP core clock frequencies (Hz): 240..630 MHz (PLL0 / 3). */
++static const uint64_t g_iris_opp_hz[IRIS_OPP_COUNT] = {
++	240000000ULL,
++	338000000ULL,
++	420000000ULL,
++	444000000ULL,
++	533333334ULL,
++	570000000ULL,
++	630000000ULL,
++};
++
++static uint32_t
++iris_opp_for_hz(uint64_t hz)
++{
++	for (uint32_t i = 0; i < IRIS_OPP_COUNT; i++) {
++		if (g_iris_opp_hz[i] >= hz) {
++			return i;
++		}
++	}
++	return IRIS_OPP_COUNT - 1u;
++}
++
++static void
++iris_budget_retune(void)
++{
++	if (!g_iris.hw_ready) {
++		return;
++	}
++	uint32_t target = iris_opp_for_hz(iris_budget_total_cycles());
++	(void)iris_hw_set_opp(target);
++}
++
++static void
++iris_budget_record_input(struct iris_session *s, uint32_t bytes)
++{
++	bool changed = false;
++	if (bytes > s->max_input_bytes) {
++		s->max_input_bytes = bytes;
++		changed = true;
++	}
++	if (!s->bitrate) {
++		uint64_t now = iris_now_us();
++		if (s->fps_counted == 0) {
++			s->fps_window_us = now;
++		}
++		s->fps_counted++;
++		if (now >= s->fps_window_us && now - s->fps_window_us >= 1000000ULL) {
++			uint32_t measured = s->fps_counted;
++			if (measured < IRIS_DEFAULT_FPS) measured = IRIS_DEFAULT_FPS;
++			if (measured > IRIS_MAX_FPS) measured = IRIS_MAX_FPS;
++			if (measured != s->demand_fps || !s->fps_measured) {
++				s->demand_fps = measured;
++				s->fps_measured = true;
++				changed = true;
++			}
++			s->fps_counted = 0;
++		}
++	}
++	if (changed) {
++		iris_budget_retune();
++	}
++}
+--- a/bsd/dev/annibale/annibale_iris_opp.inc
++++ b/bsd/dev/annibale/annibale_iris_opp.inc
+@@ -0,0 +1,169 @@
++/*
++ * SM8750 Iris VPU 3.5 7-OPP PLL0 frequency and RPMh rail scaling (included by
++ * annibale_iris_hw.c). PLL0 runs 720..1890 MHz divided by 3 to 240..630 MHz.
++ */
++#define VIDCC_PLL0_L_CAL_MASK           0xffff0000u
++#define VIDCC_PLL0_L_VAL_MASK           0x0000ffffu
++#define VIDCC_PLL0_MODE_OUTCTRL         (1u << 0)
++#define VIDCC_PLL0_MODE_ACK_LATCH       (1u << 13)
++#define VIDCC_PLL0_MODE_LATCH_INPUT     (1u << 14)
++#define VIDCC_PLL0_MODE_LOCK_DET        (1u << 31)
++#define VIDCC_PLL0_USER_FSM_MODE        (1u << 25)
++#define VIDCC_PLL0_BASE_L               0x25u
++#define VIDCC_PLL0_BASE_ALPHA           0x8000u
++
++struct iris_opp_entry {
++	uint32_t core_mhz;
++	uint32_t pll_l;
++	uint32_t pll_alpha;
++	uint32_t mxc_vlvl;
++	uint32_t mmcx_vlvl;
++};
++
++static const struct iris_opp_entry g_iris_opps[IRIS_OPP_COUNT] = {
++	{ 240u, 0x25u, 0x8000u, ANNIBALE_RPMPD_LEVEL_SVS,    ANNIBALE_RPMPD_LEVEL_LOW_SVS },
++	{ 338u, 0x34u, 0xd000u, ANNIBALE_RPMPD_LEVEL_SVS,    ANNIBALE_RPMPD_LEVEL_LOW_SVS },
++	{ 420u, 0x41u, 0xa000u, ANNIBALE_RPMPD_LEVEL_SVS_L1, ANNIBALE_RPMPD_LEVEL_SVS     },
++	{ 444u, 0x45u, 0x6000u, ANNIBALE_RPMPD_LEVEL_SVS_L1, ANNIBALE_RPMPD_LEVEL_SVS_L1  },
++	{ 533u, 0x53u, 0x5556u, ANNIBALE_RPMPD_LEVEL_SVS_L1, ANNIBALE_RPMPD_LEVEL_NOM     },
++	{ 570u, 0x59u, 0x1000u, ANNIBALE_RPMPD_LEVEL_NOM,    ANNIBALE_RPMPD_LEVEL_NOM_L1  },
++	{ 630u, 0x62u, 0x7000u, ANNIBALE_RPMPD_LEVEL_NOM,    ANNIBALE_RPMPD_LEVEL_TURBO   },
++};
++
++#ifndef ANNIBALE_IRIS_HOST_TEST
++uint64_t
++iris_now_us(void)
++{
++	uint64_t ticks = 0, ns = 0;
++	clock_get_uptime(&ticks);
++	absolutetime_to_nanoseconds(ticks, &ns);
++	return ns / 1000ULL;
++}
++#endif
++
++static bool
++iris_pll0_set_rate(uint32_t target_l, uint32_t target_alpha)
++{
++	if (g_iris.vidcc == 0) {
++		return false;
++	}
++	if ((mmio_r32(g_iris.vidcc, VIDCC_PLL0_USER_CTL) & VIDCC_PLL0_USER_FSM_MODE) != 0) {
++		return false;
++	}
++	uint32_t cur_l = mmio_r32(g_iris.vidcc, VIDCC_PLL0_L_VAL);
++	mmio_w32(g_iris.vidcc, VIDCC_PLL0_L_VAL,
++	    (cur_l & VIDCC_PLL0_L_CAL_MASK) | (target_l & VIDCC_PLL0_L_VAL_MASK));
++	mmio_w32(g_iris.vidcc, VIDCC_PLL0_ALPHA_VAL, target_alpha & 0xffffu);
++
++	uint32_t mode = mmio_r32(g_iris.vidcc, VIDCC_PLL0_MODE);
++	mmio_w32(g_iris.vidcc, VIDCC_PLL0_MODE, mode | VIDCC_PLL0_MODE_LATCH_INPUT);
++	iris_sleep_us(1u);
++	mode = mmio_r32(g_iris.vidcc, VIDCC_PLL0_MODE);
++	bool acked = (mode != UINT32_MAX) && ((mode & VIDCC_PLL0_MODE_ACK_LATCH) != 0);
++	mmio_w32(g_iris.vidcc, VIDCC_PLL0_MODE, mode & ~VIDCC_PLL0_MODE_LATCH_INPUT);
++	if (!acked) {
++		return false;
++	}
++
++	bool running = (mmio_r32(g_iris.vidcc, VIDCC_PLL0_OPMODE) & 1u) != 0 &&
++	    (mmio_r32(g_iris.vidcc, VIDCC_PLL0_MODE) & VIDCC_PLL0_MODE_OUTCTRL) != 0;
++	if (running) {
++		bool locked = false;
++		for (uint32_t i = 0; i < 1500u; i++) {
++			uint32_t m = mmio_r32(g_iris.vidcc, VIDCC_PLL0_MODE);
++			if (m != UINT32_MAX && (m & VIDCC_PLL0_MODE_LOCK_DET) != 0) {
++				locked = true;
++				break;
++			}
++			iris_sleep_us(1u);
++		}
++		if (!locked) {
++			return false;
++		}
++	}
++	iris_sleep_us(100u);
++	return true;
++}
++
++static bool
++iris_opp_vote_rails(uint32_t mxc_vlvl, uint32_t mmcx_vlvl)
++{
++	/* On Xiaomi 15 (dada), live MDSS/DPU display has no separate client in annibale_rpmh;
++	 * keep mxc/mmcx at or above NOM while allowing upward boosts to NOM_L1/TURBO. */
++	if (mxc_vlvl < ANNIBALE_RPMPD_LEVEL_NOM) {
++		mxc_vlvl = ANNIBALE_RPMPD_LEVEL_NOM;
++	}
++	if (mmcx_vlvl < ANNIBALE_RPMPD_LEVEL_NOM) {
++		mmcx_vlvl = ANNIBALE_RPMPD_LEVEL_NOM;
++	}
++	bool ok_mxc = annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_VIDEO, "mxc.lvl", mxc_vlvl);
++	bool ok_mmcx = annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_VIDEO, "mmcx.lvl", mmcx_vlvl);
++	return ok_mxc && ok_mmcx;
++}
++
++bool
++iris_hw_set_opp(uint32_t target)
++{
++	if (!g_iris.hw_ready || g_iris.vidcc == 0) {
++		return false;
++	}
++	if (target >= IRIS_OPP_COUNT) {
++		target = IRIS_OPP_COUNT - 1u;
++	}
++	if (!g_iris.pll_dirty && target == g_iris.opp_index && target == g_iris.rail_opp_index) {
++		return true;
++	}
++	const struct iris_opp_entry *cur_rail = &g_iris_opps[g_iris.rail_opp_index < IRIS_OPP_COUNT ?
++	    g_iris.rail_opp_index : 0u];
++	const struct iris_opp_entry *dst = &g_iris_opps[target];
++
++	/* 1. Raise rails before raising PLL0 frequency. */
++	if (dst->mxc_vlvl > cur_rail->mxc_vlvl || dst->mmcx_vlvl > cur_rail->mmcx_vlvl) {
++		uint32_t want_mxc = dst->mxc_vlvl > cur_rail->mxc_vlvl ? dst->mxc_vlvl : cur_rail->mxc_vlvl;
++		uint32_t want_mmcx = dst->mmcx_vlvl > cur_rail->mmcx_vlvl ? dst->mmcx_vlvl : cur_rail->mmcx_vlvl;
++		if (!iris_opp_vote_rails(want_mxc, want_mmcx)) {
++			return false;
++		}
++		g_iris.rail_opp_index = target;
++	}
++
++	/* 2. Latch PLL0 whenever target differs or prior latch left MMIO dirty. */
++	if (g_iris.pll_dirty || target != g_iris.opp_index) {
++		g_iris.pll_dirty = true;
++		if (!iris_pll0_set_rate(dst->pll_l, dst->pll_alpha)) {
++			iris_say("PLL0 OPP %u->%u (%u MHz) latch/lock failed; rail OPP %u kept\n",
++			    g_iris.opp_index, target, dst->core_mhz, g_iris.rail_opp_index);
++			return false;
++		}
++		g_iris.opp_index = target;
++		g_iris.pll_dirty = false;
++	}
++
++	/* 3. Lower rails only after PLL0 is confirmed at target. */
++	const struct iris_opp_entry *now_rail = &g_iris_opps[g_iris.rail_opp_index < IRIS_OPP_COUNT ?
++	    g_iris.rail_opp_index : 0u];
++	if (dst->mxc_vlvl < now_rail->mxc_vlvl || dst->mmcx_vlvl < now_rail->mmcx_vlvl) {
++		if (!iris_opp_vote_rails(dst->mxc_vlvl, dst->mmcx_vlvl)) {
++			return false;
++		}
++	}
++	g_iris.rail_opp_index = target;
++	return true;
++}
++
++static void
++iris_pll0_reset_to_base(void)
++{
++	if (g_iris.vidcc == 0) {
++		return;
++	}
++	if (g_iris.opp_index == 0u && !g_iris.pll_dirty) {
++		return;
++	}
++	if (iris_pll0_set_rate(VIDCC_PLL0_BASE_L, VIDCC_PLL0_BASE_ALPHA)) {
++		g_iris.opp_index = 0u;
++		g_iris.pll_dirty = false;
++	} else {
++		g_iris.pll_dirty = true;
++	}
++}
