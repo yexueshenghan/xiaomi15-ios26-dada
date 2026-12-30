@@ -1,0 +1,631 @@
+--- /dev/null
++++ b/iokit/Kernel/MiniFramebufferPanelSleep.inc
+@@ -0,0 +1,97 @@
++/*
++ * The panel's own sleep and wake: DCS 0x28 (Display Off), 0x10 (Sleep In), 0x11 (Sleep Out) and
++ * 0x29 (Display On) over DSI0, on top of the brightness path (MiniFramebufferDCS.inc).
++ *
++ * dada's two O3 panels carry the standard command sequences in the device tree:
++ *   off: 28 (wait 0 ms), 10 (wait 120 ms)
++ *   on:  11 (wait 120 ms), 29 (wait 0 ms)
++ * The same as K90's panel. Boot-arg fb_dcs_sleep: 0 off, 1 (default) panel DCS sleep only.
++ * All functions here are called with dcs.lock held (panel_light takes it itself), and panel_send
++ * failures are logged only: a failed sleep packet must not end the brightness DCS for the boot.
++ *
++ * Included by MiniFramebufferFlip.inc, after MiniFramebufferDCS.inc.
++ */
++
++#define PANEL_OFF_MS        30u     /* >= dada DT's 0 ms; as K90 */
++#define PANEL_SETTLE_MS     120u    /* dada DT 0x11/0x10 wait 120 ms */
++#define PANEL_AWAKE_US      5000u   /* MIPI DCS: 5 ms after 0x11 before the next packet */
++
++static TUNABLE(uint32_t, gDcsSleep, "fb_dcs_sleep", 1);
++
++/* dcs_send returns why the packet failed, or NULL; one DCS short write (0x05), 1 byte (cmd). */
++static const char *
++panel_send(uint8_t cmd)
++{
++	uint32_t word = 0x80050000u | cmd;
++	const char * why = dcs_send(&word, 1, 4);
++	if (why != NULL) {
++		IOLog("MiniIOMobileFramebuffer: panel: %02x: %s\n", cmd, why);
++	}
++	return why;
++}
++
++static void
++panel_light(thread_call_param_t, thread_call_param_t)
++{
++	IOLockLock(dcs.lock);
++	if (panel.dark) {
++		panel.dark = false;
++		panel_send(0x29);
++		__atomic_store_n(&gDadaPanelAsleep, 0, __ATOMIC_RELEASE);
++		annibale_tl("fb power: panel on at=%llu us\n", micros(mach_absolute_time()));
++	}
++	IOLockUnlock(dcs.lock);
++}
++
++static void
++panel_sleep(void)
++{
++	if (gDcsSleep == 0 || dcs.state != DCS_READY || panel.asleep || panel.dark) {
++		return;
++	}
++	if (panel.light == NULL && (panel.light = thread_call_allocate(panel_light, NULL)) == NULL) {
++		return;
++	}
++	if (panel_send(0x28) != NULL) {
++		return;
++	}
++	IOSleep(PANEL_OFF_MS);
++	panel_send(0x10);                       /* a failure only leaves this sleep undone; no dcs_fail() */
++	panel.asleep = true;
++	panel.slept = mach_absolute_time();
++	__atomic_store_n(&gDadaPanelAsleep, 1, __ATOMIC_RELEASE);
++	annibale_tl("fb power: panel asleep at=%llu us\n", micros(panel.slept));
++}
++
++static void
++panel_wake(bool at_once)
++{
++	uint64_t due;
++
++	if (panel.asleep) {
++		clock_interval_to_absolutetime_interval(PANEL_SETTLE_MS, NSEC_PER_MSEC, &due);
++		due += panel.slept;
++		/* Sleep Out no earlier than 120 ms after Sleep In (dada DT's wait). */
++		while (mach_absolute_time() < due) {
++			delay(1000);
++		}
++		panel.asleep = false;
++		panel.dark = true;
++		panel_send(0x11);
++		/* Keys/touch/CPU/Wi-Fi become active at once, without waiting for Display On. */
++		__atomic_store_n(&gDadaPanelAsleep, 0, __ATOMIC_RELEASE);
++		delay(PANEL_AWAKE_US);
++		clock_interval_to_deadline(PANEL_SETTLE_MS, NSEC_PER_MSEC, &due);
++		annibale_tl("fb power: panel awake at=%llu us\n", micros(mach_absolute_time()));
++		if (!at_once) {
++			thread_call_enter_delayed(panel.light, due);
++		}
++	}
++	if (panel.dark && at_once) {
++		delay(PANEL_SETTLE_MS * 1000);
++		panel.dark = false;
++		panel_send(0x29);
++		__atomic_store_n(&gDadaPanelAsleep, 0, __ATOMIC_RELEASE);
++		annibale_tl("fb power: panel on at=%llu us\n", micros(mach_absolute_time()));
++	}
++}
+--- a/iokit/Kernel/MiniFramebufferDCS.inc
++++ b/iokit/Kernel/MiniFramebufferDCS.inc
+@@ -51,6 +51,20 @@
+ extern uint32_t annibale_bl_trace;
+ void annibale_tl(const char * format, ...) __printflike(1, 2);
+ }
++
++/* Power state shared with the power-change user client and the panel sleep (MiniFramebufferPanelSleep.inc).
++ * gDadaPanelRequestOff: kFBMethodRequestPowerChange(0) = 1, (1) = 0 (set unconditionally).
++ * gDadaPanelAsleep: set by panel_sleep(), cleared as soon as panel_wake() sends Sleep Out (0x11). */
++static volatile int gDadaPanelRequestOff;
++static volatile int gDadaPanelAsleep;
++
++/* The panel's own sleep state, all under dcs.lock. */
++static struct {
++	thread_call_t light;    /* 0x29 Display On, 120 ms after Sleep Out */
++	uint64_t      slept;    /* when Sleep In (0x10) was sent */
++	bool          asleep;   /* Sleep In sent */
++	bool          dark;     /* Sleep Out sent, Display On not yet */
++} panel;
+ 
+ #define DCS_DSI0_PHYS           0x0ae94000UL
+ #define DCS_DSI_SIZE            0x1000UL
+@@ -490,6 +504,7 @@
+ 
+ 	IOLockLock(dcs.lock);
+ 	if (dcs.state == DCS_READY && dcs.canRead && dcs.checks < DCS_CHECKS &&
++	    !panel.asleep && !panel.dark &&
+ 	    flip_resume_probe_locked("dcs-read", true)) {
+ 		dcs.checks++;
+ 		read = dcs_read(0x52);
+@@ -548,5 +563,6 @@
+ }
+ 
+ extern "C" bool hakios_dada_panel_is_off(void) {
+-	return dcs.state == DCS_FAILED || dcs.state == DCS_OFF;
++	return __atomic_load_n(&gDadaPanelRequestOff, __ATOMIC_ACQUIRE) != 0 ||
++	       __atomic_load_n(&gDadaPanelAsleep, __ATOMIC_ACQUIRE) != 0;
+ }
+--- a/iokit/Kernel/MiniFramebufferFlip.inc
++++ b/iokit/Kernel/MiniFramebufferFlip.inc
+@@ -327,11 +327,12 @@
+ 	dpu_scale_report_scanout(flip.pa[which]);
+ }
+ 
+-static bool flip_resume_probe_locked(const char * reason, bool retry_brightness);
++static bool flip_resume_probe_locked(const char * reason, bool retry_brightness, bool at_once = false);
+ static bool flip_resume_probe(const char * reason);
+ 
+ #include "MiniFramebufferDim.inc"
+ #include "MiniFramebufferDCS.inc"
++#include "MiniFramebufferPanelSleep.inc"
+ #include "MiniFramebufferDpuScale.inc"
+ 
+ /*
+@@ -529,8 +530,9 @@
+ 
+ /* The timed probe restores before any client can submit a frame or DCS packet. */
+ static bool
+-flip_resume_probe_locked(const char * reason, bool retry_brightness)
++flip_resume_probe_locked(const char * reason, bool retry_brightness, bool at_once)
+ {
++	panel_wake(at_once);
+ 	if (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0) {
+ 		return true;
+ 	}
+@@ -613,6 +615,9 @@
+ 		return ENOTSUP;
+ 	}
+ 	bool timed = pause_seconds != 0;
++	if (until_wake && dcs.sent != DCS_PANEL_MIN && MiniIOMobileFramebufferDCSWanted() == 0) {
++		(void) dcs_write(DCS_PANEL_MIN, false);
++	}
+ 	if (timed || until_wake) {
+ 		if (flip.pending || dcs.sent != DCS_PANEL_MIN || MiniIOMobileFramebufferDCSWanted() > DCS_PANEL_MIN ||
+ 		    (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) != 0 ||
+@@ -647,6 +652,9 @@
+ 		}
+ 		annibale_tl("fb power: pause cfg=%08x frame=%u at=%llu us\n", paused,
+ 		    flip_rd(base + FLIP_INTF_FRAME_COUNT), micros(mach_absolute_time()));
++		if (until_wake) {
++			panel_sleep();
++		}
+ 		return 0;
+ 	}
+ 	IOSleep(25);
+@@ -683,7 +691,7 @@
+ 	uint32_t paused = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE);
+ 	uint32_t frame_reg = FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT;
+ 	uint32_t frame = paused != 0 ? flip_rd(frame_reg) : 0;
+-	flip_resume_probe_locked("loader", false);
++	flip_resume_probe_locked("loader", false, true);
+ 	if (!flip_restore_autorefresh() || !dim_quiesce()) {
+ 		annibale_tl("fb return: refresh or mixer restore unconfirmed\n");
+ 		return false;
+@@ -733,7 +741,7 @@
+ extern "C" void
+ MiniIOMobileFramebufferPowerOff(void)
+ {
+-	flip_resume_probe_locked("poweroff", false);
++	flip_resume_probe_locked("poweroff", false, true);
+ 	flip_restore_autorefresh();
+ 	dim_poweroff();
+ 	if (flip.ready) {
+--- a/iokit/Kernel/MiniFramebufferUserClient.inc
++++ b/iokit/Kernel/MiniFramebufferUserClient.inc
+@@ -256,6 +256,7 @@
+ 
+ 	case kFBMethodRequestPowerChange:
+ 		if (args->scalarInputCount == 1 && in[0] <= 1) {
++			__atomic_store_n(&gDadaPanelRequestOff, in[0] == 0, __ATOMIC_RELEASE);
+ 			annibale_touch_display_power(in[0] == 1);
+ 		}
+ 		if (gFBIdleProbe != 0 && args->scalarInputCount == 1 && in[0] <= 1) {
+@@ -274,6 +275,7 @@
+ 				}
+ 			} else if (fOwner->fScreenOffCall != NULL) {
+ 				/* Let the final swap latch and the delayed DCS brightness readback finish. */
++				fOwner->fScreenOffTries = 0;
+ 				clock_interval_to_deadline(500, kMillisecondScale, &fOwner->fScreenOffDeadline);
+ 				thread_call_enter_delayed(fOwner->fScreenOffCall, fOwner->fScreenOffDeadline);
+ 			}
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -314,6 +314,7 @@
+ 	bool            fPowerOffRequested;    /* under fLock */
+ 	thread_call_t   fScreenOffCall;
+ 	uint64_t        fScreenOffDeadline;    /* under fLock */
++	uint32_t        fScreenOffTries;       /* EBUSY retries of the pause (50 x 100 ms), under fLock */
+ 	uint32_t        fFrameTimes[FRAME_TIMES + 1], fFramePauses, fFrameLongest;
+ 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
+ 	bool            fDiff;
+@@ -1087,7 +1088,14 @@
+ 		if (owner->fLayersShown == 0 && dcs.lock != NULL) {
+ 			IOLockLock(dcs.lock);
+ 			int error = flip_probe_autorefresh(0, true);
+-			if (error != 0) {
++			if (error == EBUSY && owner->fScreenOffTries < 50 && owner->fScreenOffCall != NULL) {
++				/* The last frame or its brightness read-back has not settled yet: try again. */
++				owner->fScreenOffTries++;
++				clock_interval_to_deadline(100, kMillisecondScale, &owner->fScreenOffDeadline);
++				thread_call_enter_delayed(owner->fScreenOffCall, owner->fScreenOffDeadline);
++				annibale_tl("fb power: screen-off pause busy, try=%u at=%llu us\n", owner->fScreenOffTries,
++				    micros(mach_absolute_time()));
++			} else if (error != 0) {
+ 				annibale_tl("fb power: screen-off pause skipped error=%d\n", error);
+ 			}
+ 			IOLockUnlock(dcs.lock);
+--- a/bsd/dev/adreno8/adreno8_hwsched.c
++++ b/bsd/dev/adreno8/adreno8_hwsched.c
+@@ -136,7 +136,8 @@
+ bool
+ adreno8_hwsched_start(void)
+ {
+-	const uint32_t features[][3] = {{9, adreno8_gpu8_ifpc ? 1u : 0u, 0}, {1, 1, 0}, {16, 1, 0}};
++	/* IFPC carries the time the GPU must have been idle before it is switched off (GEN8_GMU_LONG_IFPC_HYST). */
++	const uint32_t features[][3] = {{9, adreno8_gpu8_ifpc ? 1u : 0u, adreno8_gpu8_ifpc ? 0x1680u : 0u}, {1, 1, 0}, {16, 1, 0}};
+ 	const uint32_t handle = 0, preemption[] = {2, adreno8_gpu8_preempt ? 1u : 0u, 0}, aqe[] = {29, 1, 0};
+ 
+ 	if (adreno8_direct_ring || adreno8_hwsched_attempted || !adreno8_cx_ready() || !adreno8_gmu_talks ||
+--- a/bsd/dev/adreno8/adreno8_gpu.c
++++ b/bsd/dev/adreno8/adreno8_gpu.c
+@@ -25,7 +25,11 @@
+ static enum gpu_state gpu_state;
+ static struct adreno8_memory *sqe, *aqe, *powerup, *scratch, *ring;
+ static bool oob_requested, oob_acked, oob_held, gpu_hang_dumped;
++static uint32_t gpu_pwr_transients;
+ 
++#define GPU_PWR_DEBOUNCE_SAMPLES 4u
++#define GPU_PWR_DEBOUNCE_US      15u
++
+ static bool
+ gpu_fail(const char *what)
+ {
+@@ -106,22 +110,74 @@
+ 	return gpu_state != GPU_FAILED;
+ }
+ 
++/*
++ * Short-window debounce: with IFPC the GX clock/power is collapsed between frames, so one low
++ * read of GMU_PWR_CLK_STATUS can be a transient rather than a broken GPU (K90 d3539463cd25).
++ */
+ static bool
+-gpu_accessible(void)
++gpu_accessible_detail(uint32_t *first_out, uint32_t *last_out, uint32_t *samples_out)
+ {
++	uint32_t first, last, samples = 1;
++
++	if (first_out != NULL) {
++		*first_out = 0xffffffffu;
++	}
++	if (last_out != NULL) {
++		*last_out = 0xffffffffu;
++	}
++	if (samples_out != NULL) {
++		*samples_out = 0;
++	}
+ 	if (gpu_state == GPU_FAILED || !oob_acked || !oob_held ||
+ 	    !(adreno8_direct_ring ? adreno8_ordinary_ready() : adreno8_hwsched_ready()) ||
+-	    !adreno8_gpu_memory_ready() || adreno8_gpu_faulted())
++	    !adreno8_gpu_memory_ready() || adreno8_gpu_faulted() || !adreno8_gmu.base)
+ 		return false;
+-	return GMU_PWR_GX_UP(gpu_gmu_read(GMU_PWR_CLK_STATUS));
++	first = gpu_gmu_read(GMU_PWR_CLK_STATUS);
++	last = first;
++	if (!GMU_PWR_GX_UP(first)) {
++		for (uint32_t i = 1; i < GPU_PWR_DEBOUNCE_SAMPLES; i++) {
++			adreno8_sleep_us(GPU_PWR_DEBOUNCE_US);
++			last = gpu_gmu_read(GMU_PWR_CLK_STATUS);
++			samples = i + 1;
++			if (GMU_PWR_GX_UP(last)) {
++				gpu_pwr_transients++;
++				if (gpu_pwr_transients <= 16u) {
++					printf("adreno8: GPU GX power/clock transient recovered after %u retries: pwr=%#x->%#x (total=%u)\n",
++					    i, first, last, gpu_pwr_transients);
++				}
++				break;
++			}
++		}
++	}
++	if (first_out != NULL) {
++		*first_out = first;
++	}
++	if (last_out != NULL) {
++		*last_out = last;
++	}
++	if (samples_out != NULL) {
++		*samples_out = samples;
++	}
++	return GMU_PWR_GX_UP(last);
++}
++
++static bool
++gpu_accessible(void)
++{
++	return gpu_accessible_detail(NULL, NULL, NULL);
+ }
+ 
+ static bool
+ gpu_status_ok(void)
+ {
+-	uint32_t interrupt, cp;
+-	if (!gpu_accessible())
++	uint32_t interrupt, cp, pwr_first = 0xffffffffu, pwr_last = 0xffffffffu, pwr_samples = 0;
++	if (!gpu_accessible_detail(&pwr_first, &pwr_last, &pwr_samples)) {
++		printf("adreno8: GPU status inaccessible: state=%u oob=%u/%u/%u hfi=%u mem=%u fault=%u pwr=%#x/%#x samples=%u\n",
++		    (unsigned) gpu_state, oob_requested, oob_acked, oob_held,
++		    adreno8_direct_ring ? adreno8_ordinary_ready() : adreno8_hwsched_ready(),
++		    adreno8_gpu_memory_ready(), adreno8_gpu_faulted(), pwr_first, pwr_last, pwr_samples);
+ 		return gpu_fail("power, HFI or translation check");
++	}
+ 	interrupt = gpu_read(GEN8_RBBM_INT_0_STATUS);
+ 	cp = gpu_read(GEN8_CP_INTERRUPT_STATUS_GLOBAL);
+ 	if (gpu_state == GPU_FAILED)
+@@ -972,6 +1028,7 @@
+ adreno8_gpu_reset_for_recovery(void)
+ {
+ 	gpu_hang_dumped = false;
++	gpu_pwr_transients = 0;
+ 	oob_requested = false;
+ 	oob_acked = false;
+ 	oob_held = false;
+--- a/bsd/dev/adreno8/adreno8_hfi.c
++++ b/bsd/dev/adreno8/adreno8_hfi.c
+@@ -735,9 +735,12 @@
+ #define SPEED_BATT_HOT_REL_C    43
+ #define SPEED_RISE_TICKS        2
+ #define SPEED_DRAIN_US          20000
++#define SPEED_REST_NS           1000000000ull
+ 
+ uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 300;
+ static uint32_t adreno8_speed_now = 1, adreno8_speed_changes, adreno8_speed_limit, adreno8_speed_cool_ticks;
++static bool adreno8_bus_resting;        /* the speed vote carries row 0 (no DDR bandwidth) until the next submission */
++static uint32_t adreno8_bus_rests;
+ static uint8_t adreno8_speed_batt_state;
+ static uint64_t adreno8_speed_ticked, adreno8_speed_busy_seen, adreno8_speed_light_since;
+ 
+@@ -749,6 +752,21 @@
+ 	*changes = adreno8_speed_changes;
+ }
+ 
++/* HFI 30 vote: speed and its DDR bandwidth row (0 while resting). A failure never stops DVFS for good. */
++static bool
++adreno8_bus_vote(uint32_t speed, bool rest, const char *what)
++{
++	uint32_t msg[3] = { 1, speed, rest ? 0u : adreno8_speeds[speed - 1].bus };
++
++	if (!adreno8_hfi_send(30, msg, 3, what)) {
++		printf("adreno8: the vote for %s (%u MHz, row %u) was not acknowledged; staying at %u MHz\n",
++		    what, adreno8_gx_hz[speed] / 1000000, msg[2], adreno8_gx_hz[adreno8_speed_now] / 1000000);
++		return false;
++	}
++	adreno8_bus_resting = rest;
++	return true;
++}
++
+ void
+ adreno8_speed_tick(void)
+ {
+@@ -759,6 +777,9 @@
+ 	int32_t tenths = 0;
+ 	bool touch_boost, interactive_boost;
+ 
++	if (adreno8_bus_resting && !adreno8_bus_vote(adreno8_speed_now, false, "GPU memory")) {
++		return;
++	}
+ 	if (adreno8_speed_asked <= 1 || adreno8_speed_asked >= adreno8_gx_count || !adreno8_hfi_tables_sent) {
+ 		return;
+ 	}
+@@ -867,10 +888,23 @@
+ {
+ 	uint64_t now = mach_absolute_time(), touched = annibale_cpufreq_touched(), idle, touch_age;
+ 
+-	if (adreno8_speed_now <= 1 || adreno8_speed_ticked == 0 || adreno8_speed_ticked > now) {
++	if (adreno8_bus_resting) {
+ 		return;
+ 	}
++	if (adreno8_speed_asked <= 1 || adreno8_speed_ticked == 0 || adreno8_speed_ticked > now) {
++		return;
++	}
+ 	absolutetime_to_nanoseconds(now - adreno8_speed_ticked, &idle);
++	if (adreno8_speed_now <= 1) {
++		/* A GPU idle at 160 MHz for 1 s gives its memory bandwidth back (row 0); the next submit restores it. */
++		if (adreno8_gpu8_ifpc && adreno8_hfi_tables_sent && idle >= SPEED_REST_NS &&
++		    adreno8_context_drained("GPU rest", 1) &&
++		    adreno8_bus_vote(adreno8_speed_now, true, "GPU rest")) {
++			adreno8_bus_rests++;
++			printf("adreno8: idle GPU gave memory bandwidth back (row 0, %u times)\n", adreno8_bus_rests);
++		}
++		return;
++	}
+ 	absolutetime_to_nanoseconds(touched != 0 && touched <= now ? now - touched : now, &touch_age);
+ 	if (idle >= SPEED_DOWN_NS && touch_age >= (uint64_t)adreno8_touch_ms * 1000000) {
+ 		uint32_t before = adreno8_speed_now;
+@@ -996,6 +1030,7 @@
+ 	adreno8_hfi_tables_sent = false;
+ 	adreno8_hfi_seq = 0;
+ 	adreno8_speed_now = 1;
++	adreno8_bus_resting = false;
+ 	adreno8_speed_limit = 0;
+ 	adreno8_speed_cool_ticks = 0;
+ 	adreno8_speed_ticked = 0;
+--- a/bsd/dev/annibale/annibale_gpu_dispatch.c
++++ b/bsd/dev/annibale/annibale_gpu_dispatch.c
+@@ -385,6 +385,9 @@
+ 		return annibale_gpu_recover_abort(&recover_terminal);
+ 	}
+ 	adreno8_hfi_irq_resume();
++	if (adreno8_gpu8_ifpc) {
++		adreno8_gpu_oob_release();
++	}
+ 	recover_busy = false;
+ 	adreno8_say("adreno8: GPU recovery completed; submissions resumed\n");
+ 	return true;
+--- a/bsd/dev/hakios_dada_audio.c
++++ b/bsd/dev/hakios_dada_audio.c
+@@ -25,6 +25,7 @@
+  */
+ #include <kern/clock.h>
+ #include <kern/locks.h>
++#include <kern/sched_prim.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+@@ -80,6 +81,7 @@
+ #define OP_GRAPH_OPEN           0x01001000
+ #define OP_GRAPH_PREPARE        0x01001001
+ #define OP_GRAPH_START          0x01001002
++#define OP_GRAPH_STOP           0x01001003
+ #define OP_SET_CFG              0x01001006
+ #define OP_MEM_MAP              0x0100100c
+ #define OP_MEM_MAP_DONE         0x02001001
+@@ -474,6 +476,25 @@
+ 	cmd_end(&p, cmd);
+ 	finish(&p);
+ 	return command(&p, what);
++}
++
++/* Stop and restart the two playback graphs (the DSP cannot sleep while a graph runs, even fed silence). */
++static bool
++play_graphs_start(void)
++{
++	return graph_command(OP_GRAPH_PREPARE, SG_SPEAKER, "the device graph prepared") &&
++	       graph_command(OP_GRAPH_PREPARE, SG_PLAY, "the stream graph prepared") &&
++	       graph_command(OP_GRAPH_START, SG_SPEAKER, "the device graph started") &&
++	       graph_command(OP_GRAPH_START, SG_PLAY, "the stream graph started");
++}
++
++static bool
++play_graphs_stop(void)
++{
++	bool stopped = graph_command(OP_GRAPH_STOP, SG_PLAY, "the stream graph stopped");
++
++	stopped = graph_command(OP_GRAPH_STOP, SG_SPEAKER, "the device graph stopped") && stopped;
++	return stopped;
+ }
+ 
+ static bool
+@@ -603,7 +624,20 @@
+ static uint32_t ring_underruns, ring_overflows;
+ static LCK_GRP_DECLARE(daudio_group, "dada audio");
+ static LCK_SPIN_DECLARE(ring_lock, &daudio_group);
++static int feed_event;                  /* new PCM for the playback feeder */
+ 
++/* With ring_lock held: PCM the DSP has not taken yet. */
++static bool
++ring_has_data(void)
++{
++	bool has;
++
++	lck_spin_lock(&ring_lock);
++	has = ring_head != ring_tail;
++	lck_spin_unlock(&ring_lock);
++	return has;
++}
++
+ static uint32_t
+ sink(const int16_t *frames, uint32_t count)
+ {
+@@ -623,6 +657,9 @@
+ 		ring_overflows++;
+ 	}
+ 	lck_spin_unlock(&ring_lock);
++	if (taken > 0) {
++		thread_wakeup((event_t)&feed_event);
++	}
+ 	return taken;
+ }
+ 
+@@ -777,6 +814,7 @@
+ 	uint32_t applied_gen = 0, vol_below = 0, vol_gen = 0, applied_vol_gen = 0;
+ 	unsigned status_prints = 0;
+ 	bool vol_muted = false, amps_on = false, status_printed = false;
++	bool graphs_on = true;          /* audio_thread() prepared and started the playback graphs */
+ 	uint64_t last_report = mach_absolute_time(), now, interval, status_after, play_since = 0;
+ 
+ 	nanoseconds_to_absolutetime(10ull * NSEC_PER_SEC, &interval);
+@@ -784,6 +822,25 @@
+ 	redwood_guard_configure(true, 0);
+ 	redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+ 	for (;;) {
++		if (!graphs_on) {
++			if (!ring_has_data()) {
++				assert_wait((event_t)&feed_event, THREAD_UNINT);
++				if (ring_has_data()) {
++					clear_wait(current_thread(), THREAD_AWAKENED);
++				} else {
++					thread_block(THREAD_CONTINUE_NULL);
++				}
++				continue;
++			}
++			if (!play_graphs_start()) {
++				say("the played graphs did not start; retrying\n");
++				(void)play_graphs_stop();
++				delay_for_interval(20, NSEC_PER_MSEC);
++				continue;
++			}
++			graphs_on = true;
++			say("the played graphs started again\n");
++		}
+ 		uint32_t cur_below = vol_below, cur_gen = vol_gen;
+ 		bool cur_muted = vol_muted;
+ 
+@@ -812,7 +869,8 @@
+ 			hakios_dada_amp_set_route(want_route == REDWOOD_AUDIO_ROUTE_RECEIVER);
+ 			applied_gen = want_gen;
+ 		}
+-		while (sent_count - done_count < IN_FLIGHT) {
++		bool draining_to_stop = !amps_on && quiet >= QUIET_PERIODS && !ring_has_data();
++		while (!draining_to_stop && sent_count - done_count < IN_FLIGHT) {
+ 			bool loud = fill_period(next % SLOTS, vol_muted);
+ 
+ 			quiet = loud ? 0 : quiet + 1;
+@@ -837,6 +895,15 @@
+ 			amps_on = false;
+ 			redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+ 			say("silence: the amplifiers off\n");
++		}
++		if (!amps_on && quiet >= QUIET_PERIODS && sent_count == done_count && !ring_has_data()) {
++			if (play_graphs_stop()) {
++				say("silence: the played graphs stopped\n");
++			} else {
++				say("silence: the played graphs could not be stopped\n");
++			}
++			graphs_on = false;
++			continue;       /* wait for new PCM instead of feeding the stopped DSP silence */
+ 		}
+ 		now = mach_absolute_time();
+ 		/* once a second after each power-on (the first three only): the amplifiers' interrupts and PLL */
+--- a/bsd/dev/hakios_dada_cpu.c
++++ b/bsd/dev/hakios_dada_cpu.c
+@@ -4964,6 +4964,7 @@
+ 			g_cl5_backoff_en = (cl5_bo_arg != 0u) ? 1 : 0;
+ 		}
+ 	}
++	extern void AnnibaleGPUIdleSpeed(void);
+ 	for (;;) {
+ 		uint64_t now, elapsed, gpu_now;
+ 		uint32_t busy[4] = { 0 }, busy_sum[4] = { 0 }, gpu_busy, max_cpu_busy = 0;
+@@ -4974,6 +4975,7 @@
+ 		uint32_t sleep_ms = dada_gov_sleep_ms_v26(base_sleep_ms, dark_sleep, dark_ticks,
+ 		    last_max_cpu_busy, last_gpu_busy, gov_dark_idle_ms);
+ 		bool pair97 = false;
++		AnnibaleGPUIdleSpeed();      /* idle GPU speed down / 1 s memory-bandwidth rest (try-lock, never waits) */
+ 		uint32_t leeway_ms = dada_gov_dark_leeway_ms(sleep_ms, dark_sleep, coalesce);
+ 		{
+ 			bool w10_touch = false;
+--- a/bsd/dev/hakios_dada_touch.c
++++ b/bsd/dev/hakios_dada_touch.c
+@@ -1368,7 +1368,7 @@
+ 		return base;
+ 	}
+ 	if (*idle < 80u) ++*idle;
+-	return *idle < 80u ? base : (dark ? 8000u : 4000u);
++	return *idle < 80u ? base : (dark ? 30000u : 4000u);
+ }
+ 
+ static void
+--- a/bsd/dev/hakios_dada_wifi.c
++++ b/bsd/dev/hakios_dada_wifi.c
+@@ -4454,6 +4454,10 @@
+ 		wr(ep_conf + 0x98, rd(ep_conf + 0x98) | 1u << 10);
+ 		wr(ep_dbi + 0x184, (rd(ep_dbi + 0x184) & 0x0000fff0u) | 0x40df0000u | (ltr >= 2 ? 0xfu : 0));
+ 		wr(ep_conf + 0x204, (rd(ep_conf + 0x204) & 0x0000fff0u) | 0x40df0000u | (ltr >= 2 ? 0xfu : 0));
++		if (ltr >= 2) {         /* the hot reset clears ASPM L0s/L1: put them back as at boot */
++			wr(ep_dbi + DBI_LINK_CONTROL, rd(ep_dbi + DBI_LINK_CONTROL) | 3u);
++			wr(ep_conf + 0x80, rd(ep_conf + 0x80) | 3u);
++		}
+ 	}
+ 	if (ep_msi_cap != 0 && msi_sink_pa != 0 && rd(ep_conf + ep_msi_cap + 4) == 0) {
+ 		uint32_t mctl = rd(ep_conf + ep_msi_cap);

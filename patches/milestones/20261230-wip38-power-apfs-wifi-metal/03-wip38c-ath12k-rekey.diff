@@ -1,0 +1,11 @@
+--- a/src/nw_cfg80211_control.c
++++ b/src/nw_cfg80211_control.c
+@@ -211,7 +211,7 @@
+   if (akm) { assoc_request.crypto.n_akm_suites = 1; assoc_request.crypto.akm_suites[0] = akm; }
+   assoc_request.crypto.control_port = true;
+   assoc_request.crypto.control_port_ethertype = cpu_to_be16(ETH_P_PAE);
+-  assoc_request.crypto.control_port_no_encrypt = true;
++  assoc_request.crypto.control_port_no_encrypt = false;
+   assoc_request.crypto.control_port_over_nl80211 = true;
+   assoc_request.crypto.control_port_no_preauth = true;
+   int result = cfg80211_mlme_assoc(rdev, primary, &assoc_request, NULL);

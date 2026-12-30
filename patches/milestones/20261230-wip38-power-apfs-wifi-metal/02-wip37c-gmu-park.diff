@@ -1,0 +1,384 @@
+--- <WORKSPACE>/scratch/wip37c/backup/hakios_rpmh.h	2026-12-29 15:46:29
++++ <HOME>/ios26-dada-work/k90-full/work/wip37a-k90/bsd/sys/hakios_rpmh.h	2026-12-29 15:47:05
+@@ -26,7 +26,8 @@
+ #define HAKIOS_RPMH_CLIENT_IRIS         3u
+ #define HAKIOS_RPMH_CLIENT_SPECTRA      4u
+ #define HAKIOS_RPMH_CLIENT_IPA          5u
+-#define HAKIOS_RPMH_CLIENTS             6u
++#define HAKIOS_RPMH_CLIENT_GPU          6u
++#define HAKIOS_RPMH_CLIENTS             7u
+ 
+ bool hakios_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode);
+ bool hakios_rpmh_write(const char *name, uint32_t value);
+--- <WORKSPACE>/scratch/wip37c/backup/adreno8_private.h	2026-12-29 15:46:29
++++ <HOME>/ios26-dada-work/k90-full/work/wip37a-k90/bsd/dev/adreno8/adreno8_private.h	2026-12-29 15:47:05
+@@ -108,6 +108,7 @@
+ #define GDSC_SW_COLLAPSE        (1u << 0)
+ #define GDSC_HW_CONTROL         (1u << 1)
+ #define GDSC_POWER_ON           (1u << 31)
++#define GDSC_CFG_POWER_DOWN     (1u << 15)      /* Linux gdsc.c GDSC_POWER_DOWN_COMPLETE */
+ #define GPUCC_AHB_CBCR          0x90bc          /* the register bus: reports its halt untrustworthily */
+ #define GPUCC_CX_CBCR           0x90e4          /* cxo: the crystal's clock into the GPU block */
+ #define GPUCC_CX_GMU_CBCR       0x90d4          /* the GMU's */
+@@ -134,11 +135,21 @@
+ #define RSCC_RSC_STATUS         RSCC(0x4)       /* bit 16: the RSC is asleep */
+ #define RSCC_SEQ_BUSY           RSCC(0x101)
+ #define RSCC_ASLEEP             (1u << 16)      /* set means asleep, as in Linux's RSC_STATUS_PM_STATUS */
++#define RSCC_TCS_STATUS(n)      RSCC(0x34au + 0xa8u * (n)) /* GEN8_RSCC_TCS0..9_DRV0_STATUS */
++#define RSCC_TCS_COUNT          10u
++#define RSCC_TCS_IDLE           (1u << 0)
+ #define GBIF_HALT               0x114           /* window bytes: a6xx gbif's halt/ack pair (word 0x45/0x46) */
+ #define GBIF_HALT_ACK           0x118
+ #define GMU(n)                  (4u * (n) - 0x37000u)   /* xml dword index -> byte in this window */
++#define GPU_RBBM_INT_0_MASK     (4u * 0x062u)   /* GEN8_RBBM_INT_0_MASK, GX domain */
++#define GPU_RBBM_GBIF_HALT      (4u * 0x00au)   /* GEN8_RBBM_GBIF_HALT, GX domain */
++#define GPU_RBBM_GBIF_HALT_ACK  (4u * 0x00bu)   /* GEN8_RBBM_GBIF_HALT_ACK, GX domain */
++#define GPU_RBBM_GBIF_HALT_GX   (1u << 0)
+ #define GPU_GBIF_CX_CONFIG      0xf000          /* the four QSB sides are the words after it */
+ #define GPU_GBIF_HALT           0xf114          /* GEN8_GBIF_HALT, dword 0x3c45 */
++#define GPU_GBIF_HALT_ACK       0xf118          /* GEN8_GBIF_HALT_ACK, dword 0x3c46 */
++#define GPU_GBIF_CLIENT_HALT    (1u << 0)
++#define GPU_GBIF_ARB_HALT       (1u << 1)
+ #define GPU_GBIF_QSB_SIDE0      0xf00c          /* gen8_0_0_gbif_cx_regs: all four use 0x00071e20 */
+ #define GPU_GBIF_QSB_VALUE      0x00071e20
+ #define GPU_GBIF_CX_VALUE       0x20023000
+@@ -150,7 +161,10 @@
+ #define GMU_DCACHE_CONFIG       GMU(0x1f401)
+ #define GMU_SYS_BUS_CONFIG      GMU(0x1f40f)
+ #define GMU_MRC_GBIF_QOS        GMU(0x1f50b)
++#define GMU_PWR_COL_KEEPALIVE   GMU(0x1f7e4)    /* GEN8_GMUCX_PWR_COL_KEEPALIVE */
+ #define GMU_PWR_CLK_STATUS      GMU(0x1f7e8)    /* bit 0: the 3D core's supply off; bit 1: its clock off */
++#define GMU_GX_GDSCR            (0x03d68024u - 0x03d37000u)
++#define GMU_GX_CFG_GDSCR        (GMU_GX_GDSCR + 4u)
+ #define GMU_PWR_GX_UP(mask)     (((mask) & 3) == 0)
+ #define GMU_RPMH_POWER_STATE    GMU(0x1f7e9)
+ #define GMU_CX_FAL_INTF         GMU(0x1f7ec)
+@@ -447,6 +461,7 @@
+ bool adreno8_context_test(void);
+ bool adreno8_step_service(void);
+ void adreno8_gmu_reset_for_recovery(void);
++void adreno8_gmu_quiesce_for_return(void);
+ void adreno8_quiesce(void);
+ void adreno8_return_quiesce(void);
+ 
+--- <WORKSPACE>/scratch/wip37c/backup/adreno8_gmu.c	2026-12-29 15:46:29
++++ <HOME>/ios26-dada-work/k90-full/work/wip37a-k90/bsd/dev/adreno8/adreno8_gmu.c	2026-12-29 15:47:05
+@@ -1,5 +1,6 @@
+ /* SM8750 GMU memory, firmware loading, startup and diagnostics. */
+ #include "adreno8_memory_private.h"
++#include <sys/hakios_rpmh.h>
+ 
+ #define printf adreno8_say
+ 
+@@ -594,6 +595,7 @@
+ 			adreno8_put(&adreno8_gmu, "restore RSC request after wake", GMU_RSCC_CONTROL_REQ, req);
+ 			adreno8_rsc_woken_by_us = false;
+ 		}
++		adreno8_rsc_asleep_at_first = false;
+ 	}
+ 
+ 	/* gen8_gmu_register_config; BCL remains disabled. */
+@@ -648,18 +650,182 @@
+ 	return true;
+ }
+ 
+-void
+-adreno8_gmu_reset_for_recovery(void)
++static void
++adreno8_force_off_wait_us(bool allow_rpmh, uint32_t us)
+ {
+-	if (adreno8_gmu.base != 0) {
+-		adreno8_put(&adreno8_gmu, "mask ao interrupts for recovery", GMU_AO_INTERRUPT_MASK, ~0u);
+-		adreno8_put(&adreno8_gmu, "mask gmu2host interrupts for recovery", GMU_GMU2HOST_MASK, ~0u);
+-		adreno8_put(&adreno8_gmu, "clear ao interrupts for recovery", GMU_AO_INTERRUPT_CLR, ~0u);
+-		adreno8_put(&adreno8_gmu, "clear gmu2host interrupts for recovery", GMU_GMU2HOST_CLR, ~0u);
+-		adreno8_put(&adreno8_gmu, "hold CM3 in reset for recovery", GMU_CM3_SYSRESET, 1);
+-		adreno8_put(&adreno8_gmu, "clear firmware init result for recovery", GMU_FW_INIT_RESULT, 0);
++	if (allow_rpmh) {
++		adreno8_sleep_us(us);
++	} else {
++		delay(us);
++	}
++}
++
++static bool
++adreno8_poll_reg_mask(struct adreno8_block *b, uint32_t offset, uint32_t mask, uint32_t want,
++    uint32_t timeout_us, bool allow_rpmh)
++{
++	if (b->base == 0) {
++		return false;
++	}
++	for (uint32_t waited = 0;; waited += 10u) {
++		uint32_t val = adreno8_rd(b->base + offset);
++		if (val == 0xffffffffu) {
++			return false;
++		}
++		if ((val & mask) == want) {
++			return true;
++		}
++		if (waited >= timeout_us) {
++			return false;
++		}
++		adreno8_force_off_wait_us(allow_rpmh, 10u);
++	}
++}
++
++/*
++ * Force GMU and GX off safely (ported from K90 b8a55b99 / KGSL gen8_gmu_pwrctrl_suspend &
++ * Linux a6xx_gmu_force_off / a8xx_bus_clear_pending_transactions).
++ * With allow_rpmh=true (recovery in normal thread context), places a temporary host gfx/gmxc
++ * ARC vote while collapsing GX GDSC. With allow_rpmh=false (loader_return panic/stop path),
++ * uses pure lockless MMIO + spin delay without touching RPMh mutexes.
++ */
++static void
++adreno8_gmu_force_off(bool allow_rpmh)
++{
++	uint32_t pwr = 0xffffffffu;
++	bool gx_up = false;
++
++	if (adreno8_gmu.base == 0) {
++		return;
++	}
++	/* 1. Mask/clear GMU interrupts, veto GEMNOC collapse (FALNEXT), clear hang keepalive. */
++	adreno8_wr(adreno8_gmu.base + GMU_AO_INTERRUPT_MASK, ~0u);
++	adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_MASK, ~0u);
++	adreno8_wr(adreno8_gmu.base + GMU_AO_INTERRUPT_CLR, ~0u);
++	adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_CLR, ~0u);
++	adreno8_wr(adreno8_gmu.base + GMU_CX_FALNEXT_INTF, 1u);
++	adreno8_wr(adreno8_gmu.base + GMU_PWR_COL_KEEPALIVE, 0u);
++	adreno8_settle();
++
++	/* 2. Wait for pending GPU RSCC RPMh TCS votes to finish (1 ms per TCS). */
++	if (adreno8_rscc.base != 0) {
++		for (unsigned t = 0; t < RSCC_TCS_COUNT; t++) {
++			(void)adreno8_poll_reg_mask(&adreno8_rscc, RSCC_TCS_STATUS(t),
++			    RSCC_TCS_IDLE, RSCC_TCS_IDLE, 1000u, allow_rpmh);
++		}
++	}
++
++	/* 3. Clear AHB fence write-dropped status and switch fence to ALLOW mode. */
++	adreno8_wr(adreno8_gmu.base + GMU_AHB_FENCE_CLR, 0x7u);
++	adreno8_wr(adreno8_gmu.base + GMU_AHB_FENCE_CTRL, 0u);
++	adreno8_settle();
++
++	/* 4. Hold CM3 in reset first so GMU firmware cannot toggle GX/IFPC or vote concurrently. */
++	adreno8_wr(adreno8_gmu.base + GMU_CM3_SYSRESET, 1u);
++	adreno8_wr(adreno8_gmu.base + GMU_FW_INIT_RESULT, 0u);
++	adreno8_settle();
++
++	/* 5. Halt GX and CX sides of GBIF. Touch GX registers only when GX is confirmed up. */
++	pwr = adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS);
++	gx_up = pwr != 0xffffffffu && GMU_PWR_GX_UP(pwr);
++	if (adreno8_gpu.base != 0) {
++		uint32_t halt_us = allow_rpmh ? 100000u : 20000u;
++
++		if (gx_up) {
++			adreno8_wr(adreno8_gpu.base + GPU_RBBM_INT_0_MASK, 0u);
++			adreno8_wr(adreno8_gpu.base + GPU_RBBM_GBIF_HALT, GPU_RBBM_GBIF_HALT_GX);
++			adreno8_settle();
++			if (!adreno8_poll_reg_mask(&adreno8_gpu, GPU_RBBM_GBIF_HALT_ACK,
++			    GPU_RBBM_GBIF_HALT_GX, GPU_RBBM_GBIF_HALT_GX, halt_us, allow_rpmh) && allow_rpmh) {
++				printf("adreno8: recovery: GX RBBM_GBIF_HALT timed out (ack %#x)\n",
++				    adreno8_rd(adreno8_gpu.base + GPU_RBBM_GBIF_HALT_ACK));
++			}
++		}
++		adreno8_wr(adreno8_gpu.base + GPU_GBIF_HALT, GPU_GBIF_CLIENT_HALT);
+ 		adreno8_settle();
++		if (!adreno8_poll_reg_mask(&adreno8_gpu, GPU_GBIF_HALT_ACK,
++		    GPU_GBIF_CLIENT_HALT, GPU_GBIF_CLIENT_HALT, halt_us, allow_rpmh) && allow_rpmh) {
++			printf("adreno8: recovery: CX GBIF client halt timed out (ack %#x)\n",
++			    adreno8_rd(adreno8_gpu.base + GPU_GBIF_HALT_ACK));
++		}
++		adreno8_wr(adreno8_gpu.base + GPU_GBIF_HALT, GPU_GBIF_ARB_HALT);
++		adreno8_settle();
++		if (!adreno8_poll_reg_mask(&adreno8_gpu, GPU_GBIF_HALT_ACK,
++		    GPU_GBIF_ARB_HALT, GPU_GBIF_ARB_HALT, halt_us, allow_rpmh) && allow_rpmh) {
++			printf("adreno8: recovery: CX GBIF arbiter halt timed out (ack %#x)\n",
++			    adreno8_rd(adreno8_gpu.base + GPU_GBIF_HALT_ACK));
++		}
+ 	}
++
++	/* 6. Collapse GX GDSC if GX is still powered (CFG_GDSCR bit 15 POWER_DOWN_COMPLETE). */
++	pwr = adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS);
++	if (pwr != 0xffffffffu && (pwr & 3u) != 3u) {
++		bool voted_gfx = false, voted_gmxc = false;
++
++		if (allow_rpmh) {
++			voted_gfx = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_GPU, "gfx.lvl", 1u);
++			voted_gmxc = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_GPU, "gmxc.lvl", 1u);
++		}
++		uint32_t gdscr = adreno8_rd(adreno8_gmu.base + GMU_GX_GDSCR);
++		if (gdscr != 0xffffffffu) {
++			adreno8_wr(adreno8_gmu.base + GMU_GX_GDSCR, gdscr | GDSC_SW_COLLAPSE);
++			adreno8_settle();
++			if (!adreno8_poll_reg_mask(&adreno8_gmu, GMU_GX_CFG_GDSCR,
++			    GDSC_CFG_POWER_DOWN, GDSC_CFG_POWER_DOWN,
++			    allow_rpmh ? 50000u : 10000u, allow_rpmh) && allow_rpmh) {
++				printf("adreno8: recovery: GX GDSC collapse timed out (cfg %#x, pwr %#x)\n",
++				    adreno8_rd(adreno8_gmu.base + GMU_GX_CFG_GDSCR),
++				    adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS));
++			}
++		}
++		if (voted_gmxc) {
++			(void)hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_GPU, "gmxc.lvl", 0u);
++		}
++		if (voted_gfx) {
++			(void)hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_GPU, "gfx.lvl", 0u);
++		}
++	}
++
++	/* 7. RSCC sleep drops GMU-held GX/MXC/DDR votes; arm wake for next adreno8_step_gmu_start(). */
++	if (adreno8_rscc.base != 0) {
++		adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 1u);
++		adreno8_settle();
++		if (adreno8_poll_reg_mask(&adreno8_rscc, RSCC_RSC_STATUS,
++		    RSCC_ASLEEP, RSCC_ASLEEP, allow_rpmh ? 100000u : 10000u, allow_rpmh)) {
++			adreno8_rsc_asleep_at_first = true;
++		} else if (allow_rpmh) {
++			printf("adreno8: recovery: RSCC sleep timed out (status %#x)\n",
++			    adreno8_rd(adreno8_rscc.base + RSCC_RSC_STATUS));
++		}
++		adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 0u);
++		adreno8_settle();
++	}
++
++	/* 8. Release CX GBIF halt after GX collapse and RSCC sleep; gpu_register_config() clears RBBM halt. */
++	if (adreno8_gpu.base != 0) {
++		adreno8_wr(adreno8_gpu.base + GPU_GBIF_HALT, 0u);
++		adreno8_settle();
++	}
++	if (allow_rpmh) {
++		pwr = adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS);
++		if (pwr != 0xffffffffu && (pwr & 3u) != 3u) {
++			printf("adreno8: recovery: GX still powered after force-off (pwr %#x)\n", pwr);
++		}
++	}
++}
++
++void
++adreno8_gmu_quiesce_for_return(void)
++{
++	adreno8_gmu_force_off(false);
++	adreno8_gmu_runs = false;
++	adreno8_gmu_talks = false;
++}
++
++void
++adreno8_gmu_reset_for_recovery(void)
++{
++	adreno8_gmu_force_off(true);
+ 	adreno8_fw_loaded = false;
+ 	adreno8_gmu_runs = false;
+ 	adreno8_gmu_talks = false;
+--- <WORKSPACE>/scratch/wip37c/backup/adreno8.c	2026-12-29 15:46:29
++++ <HOME>/ios26-dada-work/k90-full/work/wip37a-k90/bsd/dev/adreno8/adreno8.c	2026-12-29 15:47:05
+@@ -529,11 +529,8 @@
+ void
+ adreno8_return_quiesce(void)
+ {
+-	if (adreno8_gmu.base != 0 && adreno8_gmu_runs) {
+-		adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_MASK, ~0u);
+-		adreno8_wr(adreno8_gmu.base + GMU_AHB_FENCE_CLR, ~0u);
+-		adreno8_wr(adreno8_gmu.base + GMU_CM3_SYSRESET, 1);
+-		adreno8_gmu_runs = false;
++	if (adreno8_gmu.base != 0 && (adreno8_gmu_runs || adreno8_fw_loaded)) {
++		adreno8_gmu_quiesce_for_return();
+ 	}
+ 	if (adreno8_gmu_space.is_on) {
+ 		adreno8_quiet = true;
+--- <WORKSPACE>/scratch/wip37c/backup/adreno8_gpu.c	2026-12-29 15:46:29
++++ <HOME>/ios26-dada-work/k90-full/work/wip37a-k90/bsd/dev/adreno8/adreno8_gpu.c	2026-12-29 15:47:05
+@@ -437,14 +437,14 @@
+ {
+ 	if (!gpu_aperture(0))
+ 		return false;
+-	/* a8xx hw_init releases CX and GX halts before configuring the core. */
+-	if (adreno8_direct_ring) {
++	/* a8xx hw_init releases CX and GX halts before configuring the core (both direct-ring and HWSCHED). */
++	{
+ 		const uint32_t release[] = { GEN8_GBIF_HALT, GEN8_RBBM_GBIF_HALT };
+ 		for (unsigned i = 0; i < A8_COUNT(release); i++) {
+ 			gpu_write(release[i], 0);
+ 			adreno8_settle();
+ 			if (gpu_read(release[i]) != 0)
+-				return gpu_fail("ordinary GBIF halt release readback");
++				return gpu_fail("GBIF halt release readback");
+ 		}
+ 	}
+ 	/* Polling owns error handling during this cold-reset experiment. */
+--- <WORKSPACE>/scratch/wip37c/backup/hakios_dada_cpu.c	2026-12-29 15:46:29
++++ <HOME>/ios26-dada-work/k90-full/work/wip37a-k90/bsd/dev/hakios_dada_cpu.c	2026-12-29 15:47:05
+@@ -4878,6 +4878,10 @@
+ 	PE_parse_boot_argn("dadahot", &hot, sizeof(hot));
+ 	PE_parse_boot_argn("dadacool", &cool, sizeof(cool));
+ 	PE_parse_boot_argn("dadatoohot", &too_hot, sizeof(too_hot));
++	uint32_t park_medium_mask = 0u, park_prime_mask = 0u, park_all_mask = 0u, park_arg = 1u, park_logs = 0u;
++	bool park_en = false, prime_parked = false;
++	uint64_t park_last_need = 0, park_back_abs = 0;
++	extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
+ 	for (uint32_t c = 0; c < cpus; c++) {
+ 		bool online = hakios_cpu_is_online((int)c);
+ 
+@@ -4886,10 +4890,22 @@
+ 			idle_was[c] = hakios_cpu_idle_mach((int)c);
+ 			if (c < 32u) {
+ 				cpu_online_mask |= (1u << c);
++				if (cluster[c] == 0) {
++					park_medium_mask |= (1u << c);
++				} else if (cluster[c] == 1) {
++					park_prime_mask |= (1u << c);
++				}
+ 			}
+ 		} else {
+ 			idle_was[c] = 0ull;
+ 		}
++	}
++	park_all_mask = park_medium_mask | park_prime_mask;
++	(void)PE_parse_boot_argn("dadacpu_park", &park_arg, sizeof(park_arg));
++	park_en = (park_arg != 0u && park_medium_mask != 0u && park_prime_mask != 0u);
++	nanoseconds_to_absolutetime(1500ull * NSEC_PER_MSEC, &park_back_abs);
++	if (park_en) {
++		say("park: enabled (medium=%#x prime=%#x all=%#x)\n", park_medium_mask, park_prime_mask, park_all_mask);
+ 	}
+ 	/* frequency ceilings, for heat: every CPU domain at most dadacpu_khz (0: none), the GPU at most dadagpu_mhz */
+ 	uint32_t boot_max_khz = 2400000;
+@@ -5532,6 +5548,39 @@
+ 			quiet_light = dada_quiet_light_guard_w28(quiet_light, panel_dark, cam_live || cold_boot_boost,
+ 			    wake_grace_ticks > 0u);
+ 			quiet_light = dada_quiet_light_guard_w46(quiet_light, compute_burst);
++			if (park_en) {
++				bool need_prime = cold_boot_boost ||
++				    (!panel_dark && (touch_woken || boosted || panel_woken || wake_grace_ticks > 0u ||
++				     gpu_burst_woken || gpu_sustained || compute_burst || gpu_busy >= 15u || gpu_ema >= 10u ||
++				     (domains > 0u && dom[0].khz[level[0]] >= 2800000u) ||
++				     (domains > 0u && busy[0] >= 65u) ||
++				     (domains > 1u && busy[1] >= 40u))) ||
++				    (panel_dark && domains > 0u && busy[0] >= 80u);
++				if (need_prime) {
++					park_last_need = now;
++					if (prime_parked) {
++						sched_perfcontrol_update_recommended_cores(park_all_mask);
++						prime_parked = false;
++						if (park_logs < 16u) {
++							park_logs++;
++							say("park: prime unparked (mask=%#x dark=%d busy=%u/%u gpu=%u)\n",
++							    park_all_mask, panel_dark ? 1 : 0,
++							    domains > 0u ? busy[0] : 0u, domains > 1u ? busy[1] : 0u, gpu_busy);
++						}
++					}
++				} else if (!prime_parked &&
++				    (panel_dark || (now >= park_last_need && (now - park_last_need) >= park_back_abs)) &&
++				    (panel_dark || (gpu_busy < 10u && (domains == 0u || (dom[0].khz[level[0]] < 2000000u && busy[0] < 50u))))) {
++					sched_perfcontrol_update_recommended_cores(park_medium_mask);
++					prime_parked = true;
++					if (park_logs < 16u) {
++						park_logs++;
++						say("park: prime parked (mask=%#x dark=%d busy=%u/%u gpu=%u)\n",
++						    park_medium_mask, panel_dark ? 1 : 0,
++						    domains > 0u ? busy[0] : 0u, domains > 1u ? busy[1] : 0u, gpu_busy);
++					}
++				}
++			}
+ 			if (hakios_cpu_idle_set_quiet_light != NULL) {
+ 				hakios_cpu_idle_set_quiet_light(quiet_light);
+ 			}

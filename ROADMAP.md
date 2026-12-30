@@ -1,52 +1,44 @@
 # ROADMAP — 小米 15（dada）iOS 26.6.2 后续待办清单
 
-> 当前基线：**`v0.35i`（2026-12-27）** — 免电脑双系统 `boot_b` 黄金基线
-> `dada-boot-b-ios-wip35i-apfs-24mhz-audio-v4.img`（96 MiB，SHA-256 `aef58356…`）
-> 配套载荷 `wip35i-audio-final.bin`（92,941,304 B，SHA-256 `ad6ed2fa…`）
+> 当前基线：**`v0.38`（2026-12-30）** — 免电脑双系统 `boot_b` 黄金基线
+> `dada-boot-b-ios-wip38-apfs-power-metal-v4.img`（96 MiB，SHA-256 `116daf97…`）
+> 配套载荷 `wip38-payload.bin`（93,169,592 B，SHA-256 `cb544a09…`）
 >
-> **红线（任何改动都不得回退）**：已验收的 52 GiB 原生 APFS 持久 `/private/var`、巨魔 UI 直装、
-> OLED 亮屏菜单双系统、24 MHz 音频时基（外放/听筒/通话麦 0 欠载）、双实体 SIM 5G SA/NSA +
-> Skywalk 上网 + VoLTE/VoNR、Wi-Fi 开机自动重连、蓝牙、PM8550 手电筒与 45°C 温控、GPU 120 Hz、
-> 充电稳态。每次实验都生成新变体并在 `PROGRESS.md` 记录，不得覆盖黄金基线。
+> **红线（任何改动都不得回退）**：已验收的 52 GiB 原生 APFS 持久 `/private/var`（含 K90 APFS 硬化与真实容量显示）、巨魔 UI 快速直装 & DER 签名（LocalSend 分享卡片正常）、QQ/B 站正常进入与视频播放、GPU 故障自愈不卡死、0.836 W 熄屏低功耗 & 峰值性能无损、OLED 亮屏菜单双系统、24 MHz 音频时基（外放/听筒/通话麦 0 欠载）、双实体 SIM 5G SA/NSA + Skywalk 上网 + VoLTE/VoNR、Wi-Fi 开机自动重连与 5 层抗断连硬化、蓝牙、PM8550 手电筒与 45°C 温控、GPU 120 Hz、充电稳态。每次实验都生成新变体并在 `PROGRESS.md` 记录，不得覆盖黄金基线。
 
 ---
 
-## P1 — 重点待办（用户优先）
+## 已在 `v0.38` 完成的重点项
 
-### 1. 王者荣耀画面渲染异常（音频已修好）
-- **现状**：游戏音频在 `wip35c` 24 MHz 时基 + `wip35a` RedwoodAudio 后已无爆音/欠载；但游戏画面渲染异常（具体现象待确认）。
-- **先决条件（重要）**：**开始修复前先由用户录制并上传渲染异常录屏**（或明确描述：黑块/花屏/贴图错乱/帧率/UI 错位），避免盲改。
-- **调查入口**：
-  - 日志（冷启动后 `fastboot oem log` / `get_staged`）中 `adreno8` / `AnnibaleGPU` / `annibalemetal` / `Metal` 相关行；
-  - 与 `wip35i` 基线对比是否与 24 MHz 时基、`fb_hz`、`gpu_recover=1`、`CAEnableIOSurfaceCompression=false` 相关；
-  - 怀疑方向：GL/Vulkan 纹理格式（BGRA/&BGA/YUV）、surface 压缩、HDR/色调映射、MSAA/深度、GPU 页错恢复路径。
+- ✅ **熄屏能耗/发热/占用优化（`wip37c`）**：假熄屏修复 + `fb_dcs_sleep=1`、G30 GMU `force_off` + `adreno8_ifpc=1` + HFI30 row0 带宽归零、Prime 大核熄屏停车（`0%/0%`）、V53 Jetsam 消除 `cameracaptured`/`assetsd` 崩环、精简 12 个冗余后台、暗屏 32 Hz 触控，熄屏净功耗 `~3.0 W → 0.836 W`（-72%），峰值性能无损。
+- ✅ **巨魔大包安装 Error 176/175 + 安装提速 + LocalSend 分享卡片 + 设置 138 GB 翻倍显示修复（`wip38`–`wip38k`）**：K90 APFS 硬化 + 流式 1 MiB 原地签名 + CoreEntitlements DER slot 7 + 同卷 `rename` / 单遍 `fts_open` + 开机自动清理 `SaveToFiles` `NSIRD_*` 临时残留（已自动回收 27.88 GB）+ 修复容量翻倍统计。
+- ✅ **QQ 与 B 站闪退 / GPU 故障卡死 / 视频渲染黑屏与绿屏（`wip38k`–`wip38s`）**：K90 MiniAMFI + `CNTKCTL_EL1.PL0VCTEN`；双份 Metal 驱动（`ce620f80`/`f8bb8363`/`7fcca1fb`/`bf287759`）+ Mesa AIR（`a8aad6da`/`9b525ef5`/`a4623813`/`58e9c59d` + `0038`/`0041`–`0049`）+ `AnnibaleGPU` SMMU 恢复防卡死 + `MiniIOMobileFramebuffer` 视频叠加层 + `MiniIOSurface` ABI26 12B 头。
 
-### 2. 系统占用、发热与耗电优化（不影响性能前提下优化续航）
-- **目标**：清理空转/崩溃循环的后台守护进程（已知 `UARPUpdaterServiceUSBPD`、`mobileassetd` 等），降低待机/亮屏功耗与发热，**不得牺牲**当前已验收的 GUI/音频/5G/VoLTE/Wi-Fi/双系统体验。
-- **调查入口**：
-  - 隔夜长待机日志中 Jetsam 杀进程 / crash-loop 记录；
-  - 可能长期占 CPU 的进程：`annibalemetal`/`backboardd`、`cameracaptured`、音频/网络守护进程；
-  - `dcpu: governor`、温度与频率遥测（`logs/` 中已有 10h 烤机先例）；
-  - 候选手段：ramdisk `LaunchDaemons` 裁剪/按需启动、`ProcessType`/节流键、禁用无硬件支撑的守护进程、修复其崩溃原因而非简单杀掉。
+---
 
-### 3. 锁屏密码与屏下指纹（Touch ID / BiometricKit）【新增 2026-12-27】
-- **现状**：目前无法设置锁屏密码（Keybag/SEP 链路未打通），也无屏下指纹解锁。
-- **参考**：红米 K90（同一 SM8750 / iOS 26 移植线）的 iOS 屏下指纹进展。
-- **建议路线**：
-  1. 先查清“无法设置锁屏密码”的阻断点：`Keybag`/`AppleKeyStore`/`MiniAppleKeyStore`、SEP/SEPManager 模拟、`passcode` 设置流程依赖；
-  2. 打通本地 Keybag 与锁屏密码设置/校验（与 `data-protection`、文件保护协同，注意不要破坏现有 APFS 持久化与已装 App）；
-  3. 再适配小米 15 屏下指纹传感器（`S3910` 触摸之外的 FOD 传感器、`BiometricKit`/`BiometricKitUI`、`Pearl`/`Mesa` 管线），实现录入与解锁；
-  4. 每一步必须验证：重启后 APFS 数据、巨魔已装 App、Wi-Fi 自动重连、双系统菜单不受影响。
+## P0 — 持续实测观察
 
-### 4. 隔空投送（AirDrop / AWDL）修复【新增 2026-12-27】
-- **现状**：未开发；内核侧已有 `annibale_awdl_services.h`、`awdl` 相关代码线索。
-- **方向**：AWDL 接口创建与信道调度、`apple80211`/`awdl0` 驱动接口、`sharingd`/`WiFiCloudSyncEngine`、蓝牙 BLE 发现配合；
-  先确认 Wi-Fi 驱动（ath12k 主线 + supplicant）能否承载 AWDL 时序与多信道切换。
+- **长时间待机唤醒与长时间 Wi-Fi 不断连**：`v0.38` 已合入 5 层 Wi-Fi 修复（含 `control_port_no_encrypt=false` GTK/PTK Rekey 修复 + `redwood_sta_lost` 自动重连 + `dadawifi_ltr=1` + V53 保护）与 4 项长待机唤醒硬化，仍需更长时间日常使用持续观察验证。
 
-### 5. Apple ID 登录与 App Store 修复【新增 2026-12-27】
-- **现状**：Apple ID 登录不可用，App Store 无法正常使用。
-- **根因线索**：无真实 Secure Enclave / FairPlay、设备身份与 `MobileGestalt`/`identityservicesd` 链路、`akd`/`appleaccountd` 依赖。
-- **方向**：梳理 `appleaccountd`/`identityservicesd`/`akd`/`itunesstored` 日志与阻塞点；评估本地身份/钥匙串与网络认证链路；明确哪些能力受限于无 SEP，给出可接受的最大可用范围（至少 App Store 浏览/免费应用下载需单独评估合规与可行性）。
+---
+
+## P1 — 重点待办（下一阶段候选）
+
+### 1. SM8750 Iris 硬件视频解码（`annibale_iris` + `videotoolbox_iris`）
+- **现状**：B 站等视频播放已可正常出画与正确配色，但目前走 CPU 软件解码，高码率/1080p 帧率受限且功耗较高。
+- **目标**：参考红米 K90 `videotoolbox_iris`（H.264/HEVC/VP9/AV1 硬件解码与 128 B 对齐 IOSurface），打通小米 15 硬件解码与 60 fps 流畅播放。
+
+### 2. Apple ID / App Store 与 Rootless 生态评估（参考 K90 `AuthCompat` / Rootless + ElleKit）
+- **现状**：无真实 Secure Enclave / FairPlay，原生 App Store 登录受限；红米 K90 `v0.3.13` 新增了 Rootless + ElleKit + iAuth `AuthCompat` 方案，待评估在小米 15 上的兼容性与可行范围。
+
+### 3. 锁屏密码与屏下指纹（Touch ID / BiometricKit）
+- **现状**：目前无法设置锁屏密码（Keybag/SEP 链路未打通），也无屏下指纹解锁；参考红米 K90 的 S23 Keybag + Touch ID/ACM 进展。
+
+### 4. 王者荣耀画面渲染复测与剩余修复
+- **现状**：音频已修好；`v0.38` 合入了 Mesa `0038`/`0041`–`0049`、G37 `rwa_buffer_copy_to_texture`、Metal `f8bb8363`/`7fcca1fb` 等大量渲染与同步修复，待实机复测确认当前渲染状态（如需继续修，请先提供录屏）。
+
+### 5. 整机 SS3 深睡优化（向 K90 0.29 W 靠拢）
+- **现状**：`v0.38` 熄屏稳态净功耗已降至 `0.836 W`（-72%）；进一步压低需引入整机时钟/电源域协同深睡栈。
 
 ---
 

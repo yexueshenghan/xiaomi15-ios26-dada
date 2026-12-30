@@ -1,0 +1,49 @@
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -521,2 +521,3 @@
+ #define PIPE_RESOURCE_FLAG_DRV_PRIV              (1 << 12) /* driver/winsys private */
++#define PIPE_RESOURCE_FLAG_FD_PADDED_IOSURFACE   (PIPE_RESOURCE_FLAG_DRV_PRIV << 11)
+ #define PIPE_RESOURCE_FLAG_FRONTEND_PRIV         (1 << 24) /* gallium frontend private */
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+@@ -325,6 +325,21 @@ layout_resource_for_handle(struct fd_resource *rsc, struct winsys_handle *handle
+       return false;
+    }
+ 
++   /* Only a complete IOSurface can grant its own page tail to GMEM.
++    * A large BO alone gives no permission to touch an adjacent plane.
++    * The layout-vs-BO size check above still applies to padded imports.
++    */
++   bool tail_owned = (prsc->flags & PIPE_RESOURCE_FLAG_FD_PADDED_IOSURFACE) &&
++                     handle->type == WINSYS_HANDLE_TYPE_FD && !handle->offset &&
++                     !handle->plane && prsc->target == PIPE_TEXTURE_2D &&
++                     prsc->array_size == 1 && prsc->depth0 == 1 &&
++                     prsc->nr_samples <= 1 && rsc->layout.cpp == 4 &&
++                     (prsc->bind & PIPE_BIND_RENDER_TARGET);
++   if (rsc->layout.tile_mode == TILE6_LINEAR && !rsc->layout.ubwc &&
++       (prsc->last_level > 0 ||
++        (!tail_owned && util_format_get_nblocksy(prsc->format, prsc->height0) % 4 != 0)))
++      rsc->sysmem_only = true;
++
+    return true;
+ }
+ 
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -756,8 +756,14 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+       if (rsc->sysmem_only)
+          sysmem = true;
+    }
+-   if (pfb->zsbuf.texture && pfb->zsbuf.first_layer < pfb->zsbuf.last_layer)
+-      sysmem = true;
++   if (pfb->zsbuf.texture) {
++      if (pfb->zsbuf.first_layer < pfb->zsbuf.last_layer)
++         sysmem = true;
++      struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
++      if ((!rsc->layout.tile_mode && rsc->layout.pitch0 % (16 * rsc->layout.cpp)) ||
++          rsc->sysmem_only)
++         sysmem = true;
++   }
+ 
+    /* Tessellation doesn't seem to support tiled rendering so fall back to
+     * bypass.

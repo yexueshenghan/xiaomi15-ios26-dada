@@ -1,0 +1,1340 @@
+--- <WORKSPACE>/scratch/wip38/backup-trollstore/sign.h	2026-12-23 19:35:40
++++ <HOME>/ios26-dada-work/TrollStore-k90/RootHelper/sign.h	2026-12-30 09:30:59
+@@ -8,6 +8,9 @@
+ NSString *appMainExecutablePathForAppPath(NSString *appPath);
+ BOOL isMachoFile(NSString *filePath);
+ BOOL isSameFile(NSString *path1, NSString *path2);
++BOOL machoHasDEREntitlements(NSString *filePath);
++NSDictionary *decodeDEREntitlements(const uint8_t *bytes, size_t len);
++NSData *encodeDEREntitlements(NSDictionary *dict);
+ 
+ void installLdid(NSString *ldidToCopyPath, NSString *ldidVersion);
+ BOOL isLdidInstalled(void);
+--- <WORKSPACE>/scratch/wip38/backup-trollstore/sign.m	2026-12-23 19:35:40
++++ <HOME>/ios26-dada-work/TrollStore-k90/RootHelper/sign.m	2026-12-30 09:32:26
+@@ -2,10 +2,60 @@
+ #import <TSUtil.h>
+ #include <CommonCrypto/CommonDigest.h>
+ #include <arpa/inet.h>
++#include <errno.h>
++#include <fcntl.h>
+ #include <mach-o/fat.h>
+ #include <mach-o/loader.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <sys/stat.h>
++#include <unistd.h>
+ 
++#define SIGN_STREAM_CHUNK (1024u * 1024u)
++#define MAX_FAT_ARCHS     20u
++
++static ssize_t
++preadAll(int fd, void *buf, size_t count, off_t offset)
++{
++	uint8_t *p = (uint8_t *)buf;
++	size_t done = 0;
++	while (done < count) {
++		ssize_t r = pread(fd, p + done, count - done, offset + (off_t)done);
++		if (r < 0) {
++			if (errno == EINTR) continue;
++			return -1;
++		}
++		if (r == 0) break;
++		done += (size_t)r;
++	}
++	return (ssize_t)done;
++}
++
++static BOOL
++pwriteAll(int fd, const void *buf, size_t count, off_t offset)
++{
++	const uint8_t *p = (const uint8_t *)buf;
++	size_t done = 0;
++	while (done < count) {
++		ssize_t w = pwrite(fd, p + done, count - done, offset + (off_t)done);
++		if (w < 0) {
++			if (errno == EINTR) continue;
++			return NO;
++		}
++		if (w == 0) return NO;
++		done += (size_t)w;
++	}
++	return YES;
++}
++
++static uint64_t
++be64ToHost(uint64_t v)
++{
++	return ((uint64_t)ntohl((uint32_t)(v & 0xffffffffULL)) << 32) |
++	       (uint64_t)ntohl((uint32_t)(v >> 32));
++}
++
+ NSDictionary *infoDictionaryForAppPath(NSString *appPath)
+ {
+ 	if (!appPath) return nil;
+@@ -27,22 +77,142 @@
+ 	return [appPath stringByAppendingPathComponent:exec];
+ }
+ 
+-BOOL isMachoFile(NSString *filePath)
++/*
++ * Locate a valid 64-bit ARM64 Mach-O slice inside a regular file.
++ * Skips symlinks, Java .class files (0xCAFEBABE with invalid fat archs),
++ * 32-bit / arm64_32 WatchOS binaries, x86_64 binaries, and MH_OBJECT files.
++ */
++static BOOL
++findArm64SliceInFd(int fd, uint64_t fileSize, uint64_t *sliceOffsetOut, uint64_t *sliceSizeOut, BOOL *isFatOut)
+ {
+-	FILE *file = fopen(filePath.fileSystemRepresentation, "r");
+-	if (!file) return NO;
++	if (sliceOffsetOut) *sliceOffsetOut = 0;
++	if (sliceSizeOut) *sliceSizeOut = 0;
++	if (isFatOut) *isFatOut = NO;
+ 
++	if (fileSize < sizeof(struct mach_header_64)) return NO;
++
+ 	uint32_t magic = 0;
+-	size_t n = fread(&magic, sizeof(uint32_t), 1, file);
+-	fclose(file);
+-	if (n != 1) return NO;
++	if (preadAll(fd, &magic, sizeof(magic), 0) != (ssize_t)sizeof(magic)) return NO;
+ 
+-	return magic == FAT_MAGIC || magic == FAT_CIGAM ||
+-	       magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64 ||
+-	       magic == MH_MAGIC_64 || magic == MH_CIGAM_64 ||
+-	       magic == MH_MAGIC || magic == MH_CIGAM;
++	if (magic == MH_MAGIC_64) {
++		struct mach_header_64 mh;
++		if (preadAll(fd, &mh, sizeof(mh), 0) != (ssize_t)sizeof(mh)) return NO;
++		if (mh.cputype != CPU_TYPE_ARM64 || mh.filetype == MH_OBJECT) return NO;
++		if (sliceOffsetOut) *sliceOffsetOut = 0;
++		if (sliceSizeOut) *sliceSizeOut = fileSize;
++		if (isFatOut) *isFatOut = NO;
++		return YES;
++	}
++
++	if (magic == FAT_CIGAM) {
++		struct fat_header fh;
++		if (preadAll(fd, &fh, sizeof(fh), 0) != (ssize_t)sizeof(fh)) return NO;
++		uint32_t nfat = ntohl(fh.nfat_arch);
++		if (nfat == 0 || nfat > MAX_FAT_ARCHS) return NO;
++		size_t tableBytes = (size_t)nfat * sizeof(struct fat_arch);
++		if (sizeof(fh) + tableBytes > fileSize) return NO;
++
++		struct fat_arch archs[MAX_FAT_ARCHS];
++		if (preadAll(fd, archs, tableBytes, sizeof(fh)) != (ssize_t)tableBytes) return NO;
++
++		uint64_t bestOff = 0, bestSz = 0;
++		BOOL foundArm64e = NO;
++		for (uint32_t i = 0; i < nfat; i++) {
++			cpu_type_t ct = (cpu_type_t)ntohl(archs[i].cputype);
++			cpu_subtype_t cst = (cpu_subtype_t)ntohl(archs[i].cpusubtype);
++			uint64_t off = ntohl(archs[i].offset);
++			uint64_t sz = ntohl(archs[i].size);
++			if (ct != CPU_TYPE_ARM64 || sz < sizeof(struct mach_header_64) || off + sz > fileSize) {
++				continue;
++			}
++			struct mach_header_64 mh;
++			if (preadAll(fd, &mh, sizeof(mh), (off_t)off) != (ssize_t)sizeof(mh)) continue;
++			if (mh.magic != MH_MAGIC_64 || mh.cputype != CPU_TYPE_ARM64 || mh.filetype == MH_OBJECT) continue;
++
++			uint32_t sub = (uint32_t)cst & ~CPU_SUBTYPE_MASK;
++			if (sub == CPU_SUBTYPE_ARM64E) {
++				bestOff = off;
++				bestSz = sz;
++				foundArm64e = YES;
++				break;
++			}
++			if (!foundArm64e && bestSz == 0) {
++				bestOff = off;
++				bestSz = sz;
++			}
++		}
++		if (bestSz > 0) {
++			if (sliceOffsetOut) *sliceOffsetOut = bestOff;
++			if (sliceSizeOut) *sliceSizeOut = bestSz;
++			if (isFatOut) *isFatOut = YES;
++			return YES;
++		}
++		return NO;
++	}
++
++	if (magic == FAT_CIGAM_64) {
++		struct fat_header fh;
++		if (preadAll(fd, &fh, sizeof(fh), 0) != (ssize_t)sizeof(fh)) return NO;
++		uint32_t nfat = ntohl(fh.nfat_arch);
++		if (nfat == 0 || nfat > MAX_FAT_ARCHS) return NO;
++		size_t tableBytes = (size_t)nfat * sizeof(struct fat_arch_64);
++		if (sizeof(fh) + tableBytes > fileSize) return NO;
++
++		struct fat_arch_64 archs[MAX_FAT_ARCHS];
++		if (preadAll(fd, archs, tableBytes, sizeof(fh)) != (ssize_t)tableBytes) return NO;
++
++		uint64_t bestOff = 0, bestSz = 0;
++		BOOL foundArm64e = NO;
++		for (uint32_t i = 0; i < nfat; i++) {
++			cpu_type_t ct = (cpu_type_t)ntohl(archs[i].cputype);
++			cpu_subtype_t cst = (cpu_subtype_t)ntohl(archs[i].cpusubtype);
++			uint64_t off = be64ToHost(archs[i].offset);
++			uint64_t sz = be64ToHost(archs[i].size);
++			if (ct != CPU_TYPE_ARM64 || sz < sizeof(struct mach_header_64) || off + sz > fileSize) {
++				continue;
++			}
++			struct mach_header_64 mh;
++			if (preadAll(fd, &mh, sizeof(mh), (off_t)off) != (ssize_t)sizeof(mh)) continue;
++			if (mh.magic != MH_MAGIC_64 || mh.cputype != CPU_TYPE_ARM64 || mh.filetype == MH_OBJECT) continue;
++
++			uint32_t sub = (uint32_t)cst & ~CPU_SUBTYPE_MASK;
++			if (sub == CPU_SUBTYPE_ARM64E) {
++				bestOff = off;
++				bestSz = sz;
++				foundArm64e = YES;
++				break;
++			}
++			if (!foundArm64e && bestSz == 0) {
++				bestOff = off;
++				bestSz = sz;
++			}
++		}
++		if (bestSz > 0) {
++			if (sliceOffsetOut) *sliceOffsetOut = bestOff;
++			if (sliceSizeOut) *sliceSizeOut = bestSz;
++			if (isFatOut) *isFatOut = YES;
++			return YES;
++		}
++		return NO;
++	}
++
++	return NO;
+ }
+ 
++BOOL isMachoFile(NSString *filePath)
++{
++	if (!filePath.length) return NO;
++	const char *fsPath = filePath.fileSystemRepresentation;
++	struct stat sb;
++	if (lstat(fsPath, &sb) != 0 || !S_ISREG(sb.st_mode)) return NO;
++
++	int fd = open(fsPath, O_RDONLY);
++	if (fd < 0) return NO;
++	BOOL ok = findArm64SliceInFd(fd, (uint64_t)sb.st_size, NULL, NULL, NULL);
++	close(fd);
++	return ok;
++}
++
+ BOOL isSameFile(NSString *path1, NSString *path2)
+ {
+ 	struct stat sb1;
+@@ -81,103 +251,488 @@
+ 	return [trollStoreAppPath() stringByAppendingPathComponent:@"ldid"];
+ }
+ 
+-/* Extract the preferred ARM64 slice from a Fat Mach-O if needed. */
+-static NSMutableData *extractPreferredSliceData(NSData *rawData)
+-{
+-	if (!rawData || rawData.length < sizeof(uint32_t)) return nil;
+-	const uint8_t *bytes = (const uint8_t *)rawData.bytes;
+-	size_t length = rawData.length;
+-	uint32_t magic = *(const uint32_t *)bytes;
++/* ---- Apple CoreEntitlements ASN.1 DER encoder / decoder (CSMAGIC_EMBEDDED_DER_ENTITLEMENTS 0xfade7172) ---- */
+ 
+-	if (magic == MH_MAGIC_64) {
+-		return [rawData mutableCopy];
+-	}
+-	if (magic == FAT_CIGAM && length >= sizeof(struct fat_header)) {
+-		uint32_t nfat = ntohl(((const struct fat_header *)bytes)->nfat_arch);
+-		if (sizeof(struct fat_header) + (size_t)nfat * sizeof(struct fat_arch) > length) {
+-			return nil;
++static void
++derAppendTLV(NSMutableData *out, uint8_t tag, const void *bytes, size_t len)
++{
++	[out appendBytes:&tag length:1];
++	if (len < 0x80) {
++		uint8_t l = (uint8_t)len;
++		[out appendBytes:&l length:1];
++	} else {
++		uint8_t tmp[8];
++		size_t n = 0;
++		size_t rem = len;
++		while (rem > 0) {
++			tmp[7 - n] = (uint8_t)(rem & 0xff);
++			rem >>= 8;
++			n++;
+ 		}
+-		const struct fat_arch *archs = (const struct fat_arch *)(bytes + sizeof(struct fat_header));
+-		uint32_t bestOffset = 0;
+-		uint32_t bestSize = 0;
+-		BOOL foundArm64e = NO;
++		uint8_t hdr = (uint8_t)(0x80 | n);
++		[out appendBytes:&hdr length:1];
++		[out appendBytes:tmp + (8 - n) length:n];
++	}
++	if (len > 0 && bytes) {
++		[out appendBytes:bytes length:len];
++	}
++}
+ 
+-		for (uint32_t i = 0; i < nfat; i++) {
+-			cpu_type_t cputype = (cpu_type_t)ntohl(archs[i].cputype);
+-			cpu_subtype_t cpusubtype = (cpu_subtype_t)ntohl(archs[i].cpusubtype);
+-			uint32_t offset = ntohl(archs[i].offset);
+-			uint32_t size = ntohl(archs[i].size);
+-			if (cputype != CPU_TYPE_ARM64 || (size_t)offset + size > length) {
+-				continue;
+-			}
+-			uint32_t sub = (uint32_t)cpusubtype & ~CPU_SUBTYPE_MASK;
+-			if (sub == CPU_SUBTYPE_ARM64E) {
+-				bestOffset = offset;
+-				bestSize = size;
+-				foundArm64e = YES;
+-				break;
+-			}
+-			if (!foundArm64e && bestSize == 0) {
+-				bestOffset = offset;
+-				bestSize = size;
+-			}
+-		}
+-		if (bestSize > 0) {
+-			return [[rawData subdataWithRange:NSMakeRange(bestOffset, bestSize)] mutableCopy];
++static NSData *derEncodeValue(id obj);
++
++static NSData *
++derEncodeDictBody(NSDictionary *dict)
++{
++	NSArray<NSString *> *keys = [[dict allKeys] sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
++		NSString *sa = [a isKindOfClass:[NSString class]] ? (NSString *)a : [a description];
++		NSString *sb = [b isKindOfClass:[NSString class]] ? (NSString *)b : [b description];
++		NSData *da = [sa dataUsingEncoding:NSUTF8StringEncoding];
++		NSData *db = [sb dataUsingEncoding:NSUTF8StringEncoding];
++		size_t minLen = da.length < db.length ? da.length : db.length;
++		int cmp = memcmp(da.bytes, db.bytes, minLen);
++		if (cmp != 0) return cmp < 0 ? NSOrderedAscending : NSOrderedDescending;
++		if (da.length == db.length) return NSOrderedSame;
++		return da.length < db.length ? NSOrderedAscending : NSOrderedDescending;
++	}];
++
++	NSMutableData *body = [NSMutableData data];
++	for (id k in keys) {
++		if (![k isKindOfClass:[NSString class]]) continue;
++		NSData *val = derEncodeValue(dict[k]);
++		if (!val) continue;
++		NSData *kData = [(NSString *)k dataUsingEncoding:NSUTF8StringEncoding];
++		NSMutableData *pair = [NSMutableData data];
++		derAppendTLV(pair, 0x0c, kData.bytes, kData.length);
++		[pair appendData:val];
++		derAppendTLV(body, 0x30, pair.bytes, pair.length);
++	}
++	NSMutableData *wrapped = [NSMutableData data];
++	derAppendTLV(wrapped, 0xb0, body.bytes, body.length);
++	return wrapped;
++}
++
++static NSData *
++derEncodeInteger(int64_t v)
++{
++	uint8_t buf[8];
++	for (int i = 7; i >= 0; i--) {
++		buf[i] = (uint8_t)(v & 0xff);
++		v >>= 8;
++	}
++	size_t start = 0;
++	while (start < 7) {
++		if (buf[start] == 0x00 && (buf[start + 1] & 0x80) == 0) {
++			start++;
++		} else if (buf[start] == 0xff && (buf[start + 1] & 0x80) != 0) {
++			start++;
++		} else {
++			break;
+ 		}
+ 	}
++	NSMutableData *out = [NSMutableData data];
++	derAppendTLV(out, 0x02, buf + start, 8 - start);
++	return out;
++}
++
++static NSData *
++derEncodeValue(id obj)
++{
++	if ([obj isKindOfClass:[NSString class]]) {
++		NSData *d = [(NSString *)obj dataUsingEncoding:NSUTF8StringEncoding];
++		NSMutableData *out = [NSMutableData data];
++		derAppendTLV(out, 0x0c, d.bytes, d.length);
++		return out;
++	}
++	if ([obj isKindOfClass:[NSNumber class]]) {
++		if (CFGetTypeID((__bridge CFTypeRef)obj) == CFBooleanGetTypeID()) {
++			uint8_t b = [(NSNumber *)obj boolValue] ? 0xff : 0x00;
++			NSMutableData *out = [NSMutableData data];
++			derAppendTLV(out, 0x01, &b, 1);
++			return out;
++		}
++		return derEncodeInteger([(NSNumber *)obj longLongValue]);
++	}
++	if ([obj isKindOfClass:[NSArray class]]) {
++		NSMutableData *body = [NSMutableData data];
++		for (id elem in (NSArray *)obj) {
++			NSData *ed = derEncodeValue(elem);
++			if (ed) [body appendData:ed];
++		}
++		NSMutableData *out = [NSMutableData data];
++		derAppendTLV(out, 0x30, body.bytes, body.length);
++		return out;
++	}
++	if ([obj isKindOfClass:[NSDictionary class]]) {
++		return derEncodeDictBody((NSDictionary *)obj);
++	}
++	if ([obj isKindOfClass:[NSData class]]) {
++		NSData *d = (NSData *)obj;
++		NSMutableData *out = [NSMutableData data];
++		derAppendTLV(out, 0x04, d.bytes, d.length);
++		return out;
++	}
+ 	return nil;
+ }
+ 
+-static BOOL isSliceEncrypted(NSData *sliceData)
++NSData *
++encodeDEREntitlements(NSDictionary *dict)
+ {
+-	if (!sliceData || sliceData.length < sizeof(struct mach_header_64)) return NO;
+-	const uint8_t *bytes = (const uint8_t *)sliceData.bytes;
+-	if (*(const uint32_t *)bytes != MH_MAGIC_64) return NO;
++	if (![dict isKindOfClass:[NSDictionary class]]) return nil;
++	NSMutableData *inner = [NSMutableData data];
++	uint8_t ver = 1;
++	derAppendTLV(inner, 0x02, &ver, 1);
++	NSData *dictDer = derEncodeDictBody(dict);
++	if (!dictDer) return nil;
++	[inner appendData:dictDer];
+ 
+-	const struct mach_header_64 *mh = (const struct mach_header_64 *)bytes;
+-	size_t at = sizeof(struct mach_header_64);
+-	for (uint32_t i = 0; i < mh->ncmds; i++) {
+-		if (at + sizeof(struct load_command) > sliceData.length) break;
+-		const struct load_command *lc = (const struct load_command *)(bytes + at);
+-		if (lc->cmdsize < sizeof(struct load_command) || at + lc->cmdsize > sliceData.length) break;
+-		if (lc->cmd == LC_ENCRYPTION_INFO_64 && lc->cmdsize >= sizeof(struct encryption_info_command_64)) {
+-			const struct encryption_info_command_64 *enc = (const struct encryption_info_command_64 *)lc;
+-			if (enc->cryptid != 0) return YES;
++	NSMutableData *root = [NSMutableData data];
++	derAppendTLV(root, 0x70, inner.bytes, inner.length);
++	return root;
++}
++
++static BOOL
++derReadTLV(const uint8_t *buf, size_t end, size_t *pos, uint8_t *tagOut, const uint8_t **valOut, size_t *lenOut)
++{
++	if (*pos + 2 > end) return NO;
++	uint8_t tag = buf[(*pos)++];
++	uint8_t l0 = buf[(*pos)++];
++	size_t len = 0;
++	if ((l0 & 0x80) == 0) {
++		len = l0;
++	} else {
++		size_t n = l0 & 0x7f;
++		if (n == 0 || n > 4 || *pos + n > end) return NO;
++		for (size_t i = 0; i < n; i++) {
++			len = (len << 8) | buf[(*pos)++];
+ 		}
+-		at += lc->cmdsize;
+ 	}
+-	return NO;
++	if (*pos + len > end) return NO;
++	*tagOut = tag;
++	*valOut = buf + *pos;
++	*lenOut = len;
++	*pos += len;
++	return YES;
+ }
+ 
+-/*
+- * Sign a single 64-bit Mach-O binary in-place with an ad-hoc SHA-256 CodeDirectory (version 0x20100)
+- * and XML entitlements blob (0xfade7171). Returns 0 on success, 180 if FairPlay-encrypted, 175 on error.
+- */
+-static int signMachOFile(NSString *path, NSDictionary *entitlements)
++static id derDecodeValue(uint8_t tag, const uint8_t *val, size_t len, int depth);
++
++static NSDictionary *
++derDecodeDict(const uint8_t *val, size_t len, int depth)
+ {
+-	NSData *rawData = [NSData dataWithContentsOfFile:path];
+-	NSMutableData *data = extractPreferredSliceData(rawData);
+-	if (!data || data.length < sizeof(struct mach_header_64)) {
++	if (depth > 16) return nil;
++	NSMutableDictionary *dict = [NSMutableDictionary dictionary];
++	size_t pos = 0;
++	while (pos < len) {
++		uint8_t ptag = 0;
++		const uint8_t *pval = NULL;
++		size_t plen = 0;
++		if (!derReadTLV(val, len, &pos, &ptag, &pval, &plen) || ptag != 0x30) return nil;
++		size_t ipos = 0;
++		uint8_t ktag = 0, vtag = 0;
++		const uint8_t *kval = NULL, *vval = NULL;
++		size_t klen = 0, vlen = 0;
++		if (!derReadTLV(pval, plen, &ipos, &ktag, &kval, &klen) || ktag != 0x0c) return nil;
++		if (!derReadTLV(pval, plen, &ipos, &vtag, &vval, &vlen)) return nil;
++		NSString *key = [[NSString alloc] initWithBytes:kval length:klen encoding:NSUTF8StringEncoding];
++		id obj = derDecodeValue(vtag, vval, vlen, depth + 1);
++		if (key && obj) {
++			dict[key] = obj;
++		}
++	}
++	return dict;
++}
++
++static id
++derDecodeValue(uint8_t tag, const uint8_t *val, size_t len, int depth)
++{
++	if (depth > 16) return nil;
++	if (tag == 0x0c) {
++		return [[NSString alloc] initWithBytes:val length:len encoding:NSUTF8StringEncoding];
++	}
++	if (tag == 0x01 && len == 1) {
++		return val[0] ? @YES : @NO;
++	}
++	if (tag == 0x02 && len >= 1 && len <= 8) {
++		int64_t v = (val[0] & 0x80) ? -1 : 0;
++		for (size_t i = 0; i < len; i++) {
++			v = (v << 8) | val[i];
++		}
++		return @(v);
++	}
++	if (tag == 0x04) {
++		return [NSData dataWithBytes:val length:len];
++	}
++	if (tag == 0x30) {
++		NSMutableArray *arr = [NSMutableArray array];
++		size_t pos = 0;
++		while (pos < len) {
++			uint8_t etag = 0;
++			const uint8_t *eval = NULL;
++			size_t elen = 0;
++			if (!derReadTLV(val, len, &pos, &etag, &eval, &elen)) return nil;
++			id elem = derDecodeValue(etag, eval, elen, depth + 1);
++			if (elem) [arr addObject:elem];
++		}
++		return arr;
++	}
++	if (tag == 0xb0) {
++		return derDecodeDict(val, len, depth + 1);
++	}
++	return nil;
++}
++
++NSDictionary *
++decodeDEREntitlements(const uint8_t *bytes, size_t len)
++{
++	if (!bytes || len < 4) return nil;
++	size_t pos = 0;
++	uint8_t rtag = 0;
++	const uint8_t *rval = NULL;
++	size_t rlen = 0;
++	if (!derReadTLV(bytes, len, &pos, &rtag, &rval, &rlen) || rtag != 0x70) return nil;
++	size_t ipos = 0;
++	uint8_t vtag = 0, dtag = 0;
++	const uint8_t *vval = NULL, *dval = NULL;
++	size_t vlen = 0, dlen = 0;
++	if (!derReadTLV(rval, rlen, &ipos, &vtag, &vval, &vlen) || vtag != 0x02) return nil;
++	if (!derReadTLV(rval, rlen, &ipos, &dtag, &dval, &dlen) || dtag != 0xb0) return nil;
++	return derDecodeDict(dval, dlen, 0);
++}
++
++BOOL
++machoHasDEREntitlements(NSString *filePath)
++{
++	if (!filePath.length) return NO;
++	const char *fsPath = filePath.fileSystemRepresentation;
++	struct stat sb;
++	if (lstat(fsPath, &sb) != 0 || !S_ISREG(sb.st_mode)) return NO;
++
++	int fd = open(fsPath, O_RDONLY);
++	if (fd < 0) return NO;
++
++	uint64_t sliceOff = 0, sliceSz = 0;
++	BOOL isFat = NO;
++	if (!findArm64SliceInFd(fd, (uint64_t)sb.st_size, &sliceOff, &sliceSz, &isFat)) {
++		close(fd);
++		return NO;
++	}
++	struct mach_header_64 mh;
++	if (preadAll(fd, &mh, sizeof(mh), (off_t)sliceOff) != (ssize_t)sizeof(mh) ||
++	    mh.sizeofcmds > 1024u * 1024u ||
++	    sizeof(mh) + (uint64_t)mh.sizeofcmds > sliceSz) {
++		close(fd);
++		return NO;
++	}
++	uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
++	if (!cmds) {
++		close(fd);
++		return NO;
++	}
++	if (preadAll(fd, cmds, mh.sizeofcmds, (off_t)(sliceOff + sizeof(mh))) != (ssize_t)mh.sizeofcmds) {
++		free(cmds);
++		close(fd);
++		return NO;
++	}
++	uint32_t csOff = 0, csSz = 0;
++	uint32_t at = 0;
++	for (uint32_t i = 0; i < mh.ncmds; i++) {
++		if (at + sizeof(struct load_command) > mh.sizeofcmds) break;
++		const struct load_command *lc = (const struct load_command *)(cmds + at);
++		if (lc->cmdsize < sizeof(struct load_command) || at + lc->cmdsize > mh.sizeofcmds) break;
++		if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
++			const struct linkedit_data_command *cs = (const struct linkedit_data_command *)lc;
++			csOff = cs->dataoff;
++			csSz = cs->datasize;
++			break;
++		}
++		at += lc->cmdsize;
++	}
++	free(cmds);
++
++	BOOL hasDER = NO;
++	if (csSz >= 12 && (uint64_t)csOff + csSz <= sliceSz && csSz <= 16u * 1024u * 1024u) {
++		uint8_t *sbBuf = (uint8_t *)malloc(csSz);
++		if (sbBuf) {
++			if (preadAll(fd, sbBuf, csSz, (off_t)(sliceOff + csOff)) == (ssize_t)csSz) {
++				uint32_t sbMagic = ntohl(*(const uint32_t *)sbBuf);
++				uint32_t sbCount = ntohl(*(const uint32_t *)(sbBuf + 8));
++				if (sbMagic == 0xfade0cc0 && 12 + (size_t)sbCount * 8 <= csSz) {
++					for (uint32_t i = 0; i < sbCount; i++) {
++						uint32_t stype = ntohl(*(const uint32_t *)(sbBuf + 12 + i * 8));
++						uint32_t soff = ntohl(*(const uint32_t *)(sbBuf + 16 + i * 8));
++						if (stype == 7 && (size_t)soff + 8 <= csSz) {
++							uint32_t emagic = ntohl(*(const uint32_t *)(sbBuf + soff));
++							uint32_t elen = ntohl(*(const uint32_t *)(sbBuf + soff + 4));
++							if (emagic == 0xfade7172 && elen >= 12 && (size_t)soff + elen <= csSz) {
++								hasDER = YES;
++								break;
++							}
++						}
++					}
++				}
++			}
++			free(sbBuf);
++		}
++	}
++	close(fd);
++	return hasDER;
++}
++
++static BOOL
++extractThinSliceInPlace(const char *fsPath, uint64_t sliceOff, uint64_t sliceSz)
++{
++	NSString *tmpPath = [NSString stringWithFormat:@"%s.trollthin", fsPath];
++	const char *tmpFs = tmpPath.fileSystemRepresentation;
++
++	int inFd = open(fsPath, O_RDONLY);
++	if (inFd < 0) return NO;
++	int outFd = open(tmpFs, O_WRONLY | O_CREAT | O_TRUNC, 0755);
++	if (outFd < 0) {
++		close(inFd);
++		return NO;
++	}
++
++	uint8_t *buf = (uint8_t *)malloc(SIGN_STREAM_CHUNK);
++	if (!buf) {
++		close(inFd);
++		close(outFd);
++		unlink(tmpFs);
++		return NO;
++	}
++
++	BOOL ok = YES;
++	uint64_t rem = sliceSz;
++	uint64_t rOff = sliceOff;
++	uint64_t wOff = 0;
++	while (rem > 0) {
++		size_t chunk = rem > SIGN_STREAM_CHUNK ? SIGN_STREAM_CHUNK : (size_t)rem;
++		if (preadAll(inFd, buf, chunk, (off_t)rOff) != (ssize_t)chunk ||
++		    !pwriteAll(outFd, buf, chunk, (off_t)wOff)) {
++			ok = NO;
++			break;
++		}
++		rOff += chunk;
++		wOff += chunk;
++		rem -= chunk;
++	}
++
++	free(buf);
++	close(inFd);
++	close(outFd);
++
++	if (!ok || rename(tmpFs, fsPath) != 0) {
++		unlink(tmpFs);
++		return NO;
++	}
++	return YES;
++}
++
++/*
++ * Sign a single 64-bit ARM64 Mach-O binary in-place using streaming I/O (< 2 MiB RAM)
++ * with an ad-hoc SHA-256 CodeDirectory (version 0x20100), XML entitlements (0xfade7171, slot 5),
++ * and CoreEntitlements DER entitlements (0xfade7172, slot 7).
++ * Returns 0 on success (or skip for non-ARM64 auxiliary file when required == NO),
++ * 180 if FairPlay-encrypted, 175 on error.
++ */
++static int
++signMachOFileEx(NSString *path, NSDictionary *entitlements, BOOL required)
++{
++	const char *fsPath = path.fileSystemRepresentation;
++	struct stat sb;
++	if (lstat(fsPath, &sb) != 0 || !S_ISREG(sb.st_mode)) {
++		return required ? 175 : 0;
++	}
++
++	uint64_t fileSize = (uint64_t)sb.st_size;
++	int fd = open(fsPath, O_RDWR);
++	if (fd < 0) {
++		fprintf(stderr, "[signMachOFile] open failed path=%s errno=%d\n", fsPath, errno);
++		return required ? 175 : 0;
++	}
++
++	uint64_t sliceOff = 0, sliceSz = 0;
++	BOOL isFat = NO;
++	if (!findArm64SliceInFd(fd, fileSize, &sliceOff, &sliceSz, &isFat)) {
++		close(fd);
++		if (required) {
++			fprintf(stderr, "[signMachOFile] no arm64 slice path=%s size=%llu\n", fsPath, (unsigned long long)fileSize);
++			return 175;
++		}
++		return 0;
++	}
++
++	if (isFat) {
++		close(fd);
++		if (!extractThinSliceInPlace(fsPath, sliceOff, sliceSz)) {
++			fprintf(stderr, "[signMachOFile] thin extract failed path=%s errno=%d\n", fsPath, errno);
++			return 175;
++		}
++		fileSize = sliceSz;
++		fd = open(fsPath, O_RDWR);
++		if (fd < 0) {
++			fprintf(stderr, "[signMachOFile] reopen thin failed path=%s errno=%d\n", fsPath, errno);
++			return 175;
++		}
++	}
++
++	struct mach_header_64 mh;
++	if (preadAll(fd, &mh, sizeof(mh), 0) != (ssize_t)sizeof(mh) ||
++	    mh.magic != MH_MAGIC_64 || mh.cputype != CPU_TYPE_ARM64) {
++		close(fd);
++		if (required) {
++			fprintf(stderr, "[signMachOFile] invalid mach_header_64 path=%s\n", fsPath);
++			return 175;
++		}
++		return 0;
++	}
++	if (mh.sizeofcmds > 4u * 1024u * 1024u || sizeof(mh) + (uint64_t)mh.sizeofcmds > fileSize) {
++		close(fd);
++		fprintf(stderr, "[signMachOFile] bad sizeofcmds=%u fileSize=%llu path=%s\n",
++		    mh.sizeofcmds, (unsigned long long)fileSize, fsPath);
++		return required ? 175 : 0;
++	}
++
++	size_t hdrAlloc = sizeof(mh) + (size_t)mh.sizeofcmds + sizeof(struct linkedit_data_command);
++	uint8_t *hdrBuf = (uint8_t *)calloc(1, hdrAlloc);
++	if (!hdrBuf) {
++		close(fd);
++		fprintf(stderr, "[signMachOFile] OOM hdrBuf path=%s\n", fsPath);
+ 		return 175;
+ 	}
+-	if (isSliceEncrypted(data)) {
+-		return 180;
++	size_t origHdrLen = sizeof(mh) + (size_t)mh.sizeofcmds;
++	if (preadAll(fd, hdrBuf, origHdrLen, 0) != (ssize_t)origHdrLen) {
++		free(hdrBuf);
++		close(fd);
++		fprintf(stderr, "[signMachOFile] pread header failed path=%s errno=%d\n", fsPath, errno);
++		return 175;
+ 	}
+ 
+-	struct mach_header_64 *mh = (struct mach_header_64 *)data.mutableBytes;
+ 	uint32_t at = sizeof(struct mach_header_64);
+ 	uint32_t cs_cmd_offset = 0;
+ 	uint32_t linkedit_cmd_offset = 0;
+-	uint32_t first_fileoff = (uint32_t)data.length;
++	uint32_t first_fileoff = (fileSize > UINT32_MAX) ? UINT32_MAX : (uint32_t)fileSize;
+ 	uint32_t orig_dataoff = 0;
+ 	uint32_t orig_datasize = 0;
++	BOOL encrypted = NO;
+ 
+-	for (uint32_t i = 0; i < mh->ncmds; i++) {
+-		if (at + sizeof(struct load_command) > data.length) return 175;
+-		struct load_command *lc = (struct load_command *)((uint8_t *)data.mutableBytes + at);
+-		if (lc->cmdsize < sizeof(struct load_command) || at + lc->cmdsize > data.length) return 175;
+-		if (lc->cmd == LC_SEGMENT_64) {
++	for (uint32_t i = 0; i < mh.ncmds; i++) {
++		if (at + sizeof(struct load_command) > origHdrLen) {
++			free(hdrBuf);
++			close(fd);
++			fprintf(stderr, "[signMachOFile] load_command OOB path=%s\n", fsPath);
++			return required ? 175 : 0;
++		}
++		struct load_command *lc = (struct load_command *)(hdrBuf + at);
++		if (lc->cmdsize < sizeof(struct load_command) || at + lc->cmdsize > origHdrLen) {
++			free(hdrBuf);
++			close(fd);
++			fprintf(stderr, "[signMachOFile] load_command size OOB path=%s\n", fsPath);
++			return required ? 175 : 0;
++		}
++		if (lc->cmd == LC_ENCRYPTION_INFO_64 && lc->cmdsize >= sizeof(struct encryption_info_command_64)) {
++			const struct encryption_info_command_64 *enc = (const struct encryption_info_command_64 *)lc;
++			if (enc->cryptid != 0) encrypted = YES;
++		} else if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+ 			struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+ 			if (strcmp(seg->segname, "__LINKEDIT") == 0) {
+ 				linkedit_cmd_offset = at;
+@@ -185,7 +740,17 @@
+ 			if (seg->fileoff > 0 && seg->fileoff < first_fileoff) {
+ 				first_fileoff = (uint32_t)seg->fileoff;
+ 			}
+-		} else if (lc->cmd == LC_CODE_SIGNATURE) {
++			if (seg->fileoff == 0 && seg->nsects > 0) {
++				size_t secBase = at + sizeof(struct segment_command_64);
++				for (uint32_t s = 0; s < seg->nsects; s++) {
++					if (secBase + (size_t)(s + 1) * sizeof(struct section_64) > at + lc->cmdsize) break;
++					const struct section_64 *sect = (const struct section_64 *)(hdrBuf + secBase + (size_t)s * sizeof(struct section_64));
++					if (sect->offset > 0 && sect->offset < first_fileoff) {
++						first_fileoff = sect->offset;
++					}
++				}
++			}
++		} else if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+ 			cs_cmd_offset = at;
+ 			struct linkedit_data_command *cs = (struct linkedit_data_command *)lc;
+ 			orig_dataoff = cs->dataoff;
+@@ -193,34 +758,56 @@
+ 		}
+ 		at += lc->cmdsize;
+ 	}
++
++	if (encrypted) {
++		free(hdrBuf);
++		close(fd);
++		return 180;
++	}
+ 	if (linkedit_cmd_offset == 0) {
+-		return 175;
++		free(hdrBuf);
++		close(fd);
++		if (required) {
++			fprintf(stderr, "[signMachOFile] missing __LINKEDIT path=%s\n", fsPath);
++			return 175;
++		}
++		return 0;
+ 	}
+ 
++	/* Read existing entitlements (XML slot 5 or DER slot 7) directly from signature tail. */
+ 	NSMutableDictionary *ent = [NSMutableDictionary dictionary];
+-	if (cs_cmd_offset != 0 && (size_t)orig_dataoff + orig_datasize <= data.length && orig_datasize >= 12) {
+-		const uint8_t *sb_bytes = (const uint8_t *)data.bytes + orig_dataoff;
+-		uint32_t sb_magic = ntohl(*(const uint32_t *)sb_bytes);
+-		uint32_t sb_count = ntohl(*(const uint32_t *)(sb_bytes + 8));
+-		if (sb_magic == 0xfade0cc0 && 12 + (size_t)sb_count * 8 <= orig_datasize) {
+-			for (uint32_t i = 0; i < sb_count; i++) {
+-				uint32_t stype = ntohl(*(const uint32_t *)(sb_bytes + 12 + i * 8));
+-				uint32_t soff = ntohl(*(const uint32_t *)(sb_bytes + 16 + i * 8));
+-				if (stype == 5 && (size_t)soff + 8 <= orig_datasize) {
+-					uint32_t emagic = ntohl(*(const uint32_t *)(sb_bytes + soff));
+-					uint32_t elen = ntohl(*(const uint32_t *)(sb_bytes + soff + 4));
+-					if (emagic == 0xfade7171 && elen >= 8 && (size_t)soff + elen <= orig_datasize) {
+-						NSData *exData = [NSData dataWithBytes:sb_bytes + soff + 8 length:elen - 8];
+-						NSDictionary *existing = [NSPropertyListSerialization propertyListWithData:exData
+-						                                                                   options:0
+-						                                                                    format:NULL
+-						                                                                     error:nil];
+-						if ([existing isKindOfClass:[NSDictionary class]]) {
+-							[ent addEntriesFromDictionary:existing];
++	if (cs_cmd_offset != 0 && orig_datasize >= 12 &&
++	    (uint64_t)orig_dataoff + orig_datasize <= fileSize && orig_datasize <= 16u * 1024u * 1024u) {
++		uint8_t *sb_bytes = (uint8_t *)malloc(orig_datasize);
++		if (sb_bytes) {
++			if (preadAll(fd, sb_bytes, orig_datasize, (off_t)orig_dataoff) == (ssize_t)orig_datasize) {
++				uint32_t sb_magic = ntohl(*(const uint32_t *)sb_bytes);
++				uint32_t sb_count = ntohl(*(const uint32_t *)(sb_bytes + 8));
++				if (sb_magic == 0xfade0cc0 && 12 + (size_t)sb_count * 8 <= orig_datasize) {
++					NSDictionary *xmlExisting = nil;
++					NSDictionary *derExisting = nil;
++					for (uint32_t i = 0; i < sb_count; i++) {
++						uint32_t stype = ntohl(*(const uint32_t *)(sb_bytes + 12 + i * 8));
++						uint32_t soff = ntohl(*(const uint32_t *)(sb_bytes + 16 + i * 8));
++						if ((size_t)soff + 8 > orig_datasize) continue;
++						uint32_t emagic = ntohl(*(const uint32_t *)(sb_bytes + soff));
++						uint32_t elen = ntohl(*(const uint32_t *)(sb_bytes + soff + 4));
++						if (elen < 8 || (size_t)soff + elen > orig_datasize) continue;
++						if (stype == 5 && emagic == 0xfade7171) {
++							NSData *exData = [NSData dataWithBytes:sb_bytes + soff + 8 length:elen - 8];
++							id parsed = [NSPropertyListSerialization propertyListWithData:exData options:0 format:NULL error:nil];
++							if ([parsed isKindOfClass:[NSDictionary class]]) {
++								xmlExisting = (NSDictionary *)parsed;
++							}
++						} else if (stype == 7 && emagic == 0xfade7172) {
++							derExisting = decodeDEREntitlements(sb_bytes + soff + 8, elen - 8);
+ 						}
+ 					}
++					if (derExisting) [ent addEntriesFromDictionary:derExisting];
++					if (xmlExisting) [ent addEntriesFromDictionary:xmlExisting];
+ 				}
+ 			}
++			free(sb_bytes);
+ 		}
+ 	}
+ 
+@@ -233,7 +820,13 @@
+ 	                                                         format:NSPropertyListXMLFormat_v1_0
+ 	                                                        options:0
+ 	                                                          error:nil];
+-	if (!xml) return 175;
++	NSData *der = encodeDEREntitlements(ent);
++	if (!xml || !der) {
++		free(hdrBuf);
++		close(fd);
++		fprintf(stderr, "[signMachOFile] failed to encode xml/der entitlements path=%s\n", fsPath);
++		return 175;
++	}
+ 
+ 	uint32_t ent_blob_len = 8 + (uint32_t)xml.length;
+ 	NSMutableData *ent_blob = [NSMutableData dataWithLength:ent_blob_len];
+@@ -241,31 +834,40 @@
+ 	eh[0] = htonl(0xfade7171);
+ 	eh[1] = htonl(ent_blob_len);
+ 	memcpy((uint8_t *)ent_blob.mutableBytes + 8, xml.bytes, xml.length);
+-
+ 	uint8_t ent_hash[32];
+ 	CC_SHA256(ent_blob.bytes, (CC_LONG)ent_blob.length, ent_hash);
+ 
++	uint32_t der_blob_len = 8 + (uint32_t)der.length;
++	NSMutableData *der_blob = [NSMutableData dataWithLength:der_blob_len];
++	uint32_t *dh = (uint32_t *)der_blob.mutableBytes;
++	dh[0] = htonl(0xfade7172);
++	dh[1] = htonl(der_blob_len);
++	memcpy((uint8_t *)der_blob.mutableBytes + 8, der.bytes, der.length);
++	uint8_t der_hash[32];
++	CC_SHA256(der_blob.bytes, (CC_LONG)der_blob.length, der_hash);
++
+ 	uint32_t req_blob[3] = { htonl(0xfade0c01), htonl(12), 0 };
+ 	uint8_t req_hash[32];
+ 	CC_SHA256(req_blob, 12, req_hash);
+ 
+ 	uint32_t sig_blob[2] = { htonl(0xfade0b01), htonl(8) };
+ 
+-	uint32_t codeLimit = (cs_cmd_offset != 0) ? orig_dataoff : (uint32_t)data.length;
+-	if (data.length > codeLimit) {
+-		[data setLength:codeLimit];
++	uint64_t rawLimit = (cs_cmd_offset != 0 && orig_dataoff > 0 && orig_dataoff <= fileSize) ? (uint64_t)orig_dataoff : fileSize;
++	uint64_t padLen = (16 - (rawLimit % 16)) % 16;
++	uint64_t codeLimit64 = rawLimit + padLen;
++	if (codeLimit64 > UINT32_MAX - 16u * 1024u * 1024u) {
++		free(hdrBuf);
++		close(fd);
++		fprintf(stderr, "[signMachOFile] binary exceeds 4GB codeLimit path=%s\n", fsPath);
++		return 175;
+ 	}
+-	while (codeLimit % 16 != 0) {
+-		[data appendBytes:"\0" length:1];
+-		codeLimit++;
+-	}
++	uint32_t codeLimit = (uint32_t)codeLimit64;
+ 
+-	uint32_t nCodeSlots = (codeLimit + 4095) / 4096;
+-	uint32_t nSpecialSlots = 5;
++	uint32_t nCodeSlots = (codeLimit + 4095u) / 4096u;
++	uint32_t nSpecialSlots = 7;
+ 	const char *ident = [path.lastPathComponent.stringByDeletingPathExtension UTF8String];
+ 	if (!ident || strlen(ident) == 0) ident = "binary";
+ 
+-	/* Version 0x20100 places scatterOffset at byte 44 (0 = none) and identifier at byte 48. */
+ 	uint32_t ident_offset = 48;
+ 	uint32_t hash_offset = ident_offset + (uint32_t)strlen(ident) + 1;
+ 	while (hash_offset % 4 != 0) hash_offset++;
+@@ -292,71 +894,128 @@
+ 
+ 	memcpy(cd_bytes + actual_hash_offset - 2 * 32, req_hash, 32);
+ 	memcpy(cd_bytes + actual_hash_offset - 5 * 32, ent_hash, 32);
++	memcpy(cd_bytes + actual_hash_offset - 7 * 32, der_hash, 32);
+ 
+-	uint32_t sb_index_size = 12 + 4 * 8;
++	uint32_t sb_index_size = 12 + 5 * 8;
+ 	uint32_t cd_offset = (sb_index_size + 15) & ~15;
+ 	uint32_t req_offset = (cd_offset + (uint32_t)cd_data.length + 15) & ~15;
+ 	uint32_t ent_offset_val = (req_offset + 12 + 15) & ~15;
+-	uint32_t sig_offset = (ent_offset_val + (uint32_t)ent_blob.length + 15) & ~15;
++	uint32_t der_offset_val = (ent_offset_val + (uint32_t)ent_blob.length + 15) & ~15;
++	uint32_t sig_offset = (der_offset_val + (uint32_t)der_blob.length + 15) & ~15;
+ 	uint32_t sb_total_size = (sig_offset + 8 + 15) & ~15;
+ 
+-	/* Update load commands before computing page hashes so page 0/1 hashes match the updated header. */
+-	mh = (struct mach_header_64 *)data.mutableBytes;
+-	struct segment_command_64 *linkedit_cmd = (struct segment_command_64 *)((uint8_t *)data.mutableBytes + linkedit_cmd_offset);
++	/* Update header + load commands in hdrBuf before hashing page 0..N. */
++	struct mach_header_64 *mh_mut = (struct mach_header_64 *)hdrBuf;
++	struct segment_command_64 *linkedit_cmd = (struct segment_command_64 *)(hdrBuf + linkedit_cmd_offset);
++	size_t newHdrLen = origHdrLen;
+ 
+ 	if (cs_cmd_offset != 0) {
+-		struct linkedit_data_command *cs_cmd = (struct linkedit_data_command *)((uint8_t *)data.mutableBytes + cs_cmd_offset);
++		struct linkedit_data_command *cs_cmd = (struct linkedit_data_command *)(hdrBuf + cs_cmd_offset);
+ 		cs_cmd->dataoff = codeLimit;
+ 		cs_cmd->datasize = sb_total_size;
+ 	} else {
+-		if (first_fileoff < sizeof(struct mach_header_64) + mh->sizeofcmds + sizeof(struct linkedit_data_command)) {
+-			return 175;
++		newHdrLen = sizeof(struct mach_header_64) + mh_mut->sizeofcmds + sizeof(struct linkedit_data_command);
++		if (first_fileoff < newHdrLen) {
++			free(hdrBuf);
++			close(fd);
++			fprintf(stderr, "[signMachOFile] no header space for LC_CODE_SIGNATURE (first=%u need=%zu) path=%s\n",
++			    first_fileoff, newHdrLen, fsPath);
++			return required ? 175 : 0;
+ 		}
+-		struct linkedit_data_command *new_cs = (struct linkedit_data_command *)((uint8_t *)data.mutableBytes + sizeof(struct mach_header_64) + mh->sizeofcmds);
++		struct linkedit_data_command *new_cs = (struct linkedit_data_command *)(hdrBuf + sizeof(struct mach_header_64) + mh_mut->sizeofcmds);
+ 		memset(new_cs, 0, sizeof(*new_cs));
+ 		new_cs->cmd = LC_CODE_SIGNATURE;
+ 		new_cs->cmdsize = sizeof(*new_cs);
+ 		new_cs->dataoff = codeLimit;
+ 		new_cs->datasize = sb_total_size;
+ 
+-		mh->ncmds += 1;
+-		mh->sizeofcmds += sizeof(*new_cs);
++		mh_mut->ncmds += 1;
++		mh_mut->sizeofcmds += sizeof(*new_cs);
+ 	}
+ 
+-	linkedit_cmd->filesize = (codeLimit + sb_total_size) - linkedit_cmd->fileoff;
+-	linkedit_cmd->vmsize = (linkedit_cmd->filesize + 0x3fff) & ~0x3fff;
++	if ((uint64_t)codeLimit + sb_total_size < linkedit_cmd->fileoff) {
++		free(hdrBuf);
++		close(fd);
++		fprintf(stderr, "[signMachOFile] codeLimit before __LINKEDIT path=%s\n", fsPath);
++		return required ? 175 : 0;
++	}
++	linkedit_cmd->filesize = ((uint64_t)codeLimit + sb_total_size) - linkedit_cmd->fileoff;
++	linkedit_cmd->vmsize = (linkedit_cmd->filesize + 0x3fffULL) & ~0x3fffULL;
+ 
+-	for (uint32_t p = 0; p < nCodeSlots; p++) {
+-		uint32_t pstart = p * 4096;
+-		uint32_t plen = (pstart + 4096 <= codeLimit) ? 4096 : (codeLimit - pstart);
+-		CC_SHA256((const uint8_t *)data.bytes + pstart, plen, cd_bytes + actual_hash_offset + p * 32);
++	/* Stream-hash 0..codeLimit in 1 MiB chunks, overlaying new header bytes at offset 0. */
++	uint8_t *chunkBuf = (uint8_t *)malloc(SIGN_STREAM_CHUNK);
++	if (!chunkBuf) {
++		free(hdrBuf);
++		close(fd);
++		fprintf(stderr, "[signMachOFile] OOM chunkBuf path=%s\n", fsPath);
++		return 175;
+ 	}
+ 
+-	NSMutableData *sb = [NSMutableData dataWithLength:sb_total_size];
+-	uint32_t *sb_words = (uint32_t *)sb.mutableBytes;
++	uint32_t pageIdx = 0;
++	for (uint64_t off = 0; off < codeLimit; off += SIGN_STREAM_CHUNK) {
++		size_t chunkLen = (codeLimit - off > SIGN_STREAM_CHUNK) ? SIGN_STREAM_CHUNK : (size_t)(codeLimit - off);
++		size_t readLen = 0;
++		if (off < rawLimit) {
++			readLen = (rawLimit - off > chunkLen) ? chunkLen : (size_t)(rawLimit - off);
++			if (preadAll(fd, chunkBuf, readLen, (off_t)off) != (ssize_t)readLen) {
++				free(chunkBuf);
++				free(hdrBuf);
++				close(fd);
++				fprintf(stderr, "[signMachOFile] pread chunk failed at %llu path=%s errno=%d\n",
++				    (unsigned long long)off, fsPath, errno);
++				return 175;
++			}
++		}
++		if (readLen < chunkLen) {
++			memset(chunkBuf + readLen, 0, chunkLen - readLen);
++		}
++		if (off < newHdrLen) {
++			size_t copyLen = (newHdrLen - off > chunkLen) ? chunkLen : (size_t)(newHdrLen - off);
++			memcpy(chunkBuf, hdrBuf + off, copyLen);
++		}
++		for (size_t pos = 0; pos < chunkLen; pos += 4096u) {
++			size_t plen = (chunkLen - pos >= 4096u) ? 4096u : (chunkLen - pos);
++			CC_SHA256(chunkBuf + pos, (CC_LONG)plen, cd_bytes + actual_hash_offset + pageIdx * 32u);
++			pageIdx++;
++		}
++	}
++	free(chunkBuf);
++
++	NSMutableData *superBlob = [NSMutableData dataWithLength:sb_total_size];
++	uint32_t *sb_words = (uint32_t *)superBlob.mutableBytes;
+ 	sb_words[0] = htonl(0xfade0cc0);
+ 	sb_words[1] = htonl(sb_total_size);
+-	sb_words[2] = htonl(4);
++	sb_words[2] = htonl(5);
+ 	sb_words[3] = htonl(0);
+ 	sb_words[4] = htonl(cd_offset);
+ 	sb_words[5] = htonl(2);
+ 	sb_words[6] = htonl(req_offset);
+ 	sb_words[7] = htonl(5);
+ 	sb_words[8] = htonl(ent_offset_val);
+-	sb_words[9] = htonl(0x10000);
+-	sb_words[10] = htonl(sig_offset);
++	sb_words[9] = htonl(7);
++	sb_words[10] = htonl(der_offset_val);
++	sb_words[11] = htonl(0x10000);
++	sb_words[12] = htonl(sig_offset);
+ 
+-	memcpy((uint8_t *)sb.mutableBytes + cd_offset, cd_data.bytes, cd_data.length);
+-	memcpy((uint8_t *)sb.mutableBytes + req_offset, req_blob, 12);
+-	memcpy((uint8_t *)sb.mutableBytes + ent_offset_val, ent_blob.bytes, ent_blob.length);
+-	memcpy((uint8_t *)sb.mutableBytes + sig_offset, sig_blob, 8);
++	memcpy((uint8_t *)superBlob.mutableBytes + cd_offset, cd_data.bytes, cd_data.length);
++	memcpy((uint8_t *)superBlob.mutableBytes + req_offset, req_blob, 12);
++	memcpy((uint8_t *)superBlob.mutableBytes + ent_offset_val, ent_blob.bytes, ent_blob.length);
++	memcpy((uint8_t *)superBlob.mutableBytes + der_offset_val, der_blob.bytes, der_blob.length);
++	memcpy((uint8_t *)superBlob.mutableBytes + sig_offset, sig_blob, 8);
+ 
+-	[data appendData:sb];
++	uint8_t zeros[16] = {0};
++	BOOL writeOk = pwriteAll(fd, hdrBuf, newHdrLen, 0) &&
++	               (padLen == 0 || pwriteAll(fd, zeros, (size_t)padLen, (off_t)rawLimit)) &&
++	               pwriteAll(fd, superBlob.bytes, sb_total_size, (off_t)codeLimit) &&
++	               ftruncate(fd, (off_t)((uint64_t)codeLimit + sb_total_size)) == 0;
+ 
+-	if (![data writeToFile:path atomically:YES]) {
++	free(hdrBuf);
++	close(fd);
++	if (!writeOk) {
++		fprintf(stderr, "[signMachOFile] pwrite/ftruncate failed path=%s errno=%d\n", fsPath, errno);
+ 		return 175;
+ 	}
+-	chmod(path.fileSystemRepresentation, 0755);
++	chmod(fsPath, 0755);
+ 	return 0;
+ }
+ 
+@@ -367,7 +1026,7 @@
+ 		return 174;
+ 	}
+ 	if (!isDir) {
+-		return signMachOFile(filePath, entitlements);
++		return signMachOFileEx(filePath, entitlements, YES);
+ 	}
+ 
+ 	NSDirectoryEnumerator *enumerator = [[NSFileManager defaultManager] enumeratorAtURL:[NSURL fileURLWithPath:filePath]
+@@ -376,9 +1035,8 @@
+ 	                                                                       errorHandler:nil];
+ 	for (NSURL *fileURL in enumerator) {
+ 		NSString *subPath = fileURL.path;
+-		BOOL subDir = NO;
+-		if ([[NSFileManager defaultManager] fileExistsAtPath:subPath isDirectory:&subDir] && !subDir && isMachoFile(subPath)) {
+-			int r = signMachOFile(subPath, nil);
++		if (isMachoFile(subPath)) {
++			int r = signMachOFileEx(subPath, nil, NO);
+ 			if (r != 0 && r != 180) {
+ 				return r;
+ 			}
+@@ -392,11 +1050,49 @@
+ 	NSDictionary *appInfoDict = infoDictionaryForAppPath(appPath);
+ 	if (!appInfoDict) return 172;
+ 
++	NSString *appBundleId = appInfoDict[@"CFBundleIdentifier"];
+ 	NSString *mainExecutablePath = appMainExecutablePathForAppPath(appPath);
+ 	if (!mainExecutablePath) return 176;
+ 
+ 	if (![[NSFileManager defaultManager] fileExistsAtPath:mainExecutablePath]) return 174;
+ 
++	/* Collect main app's existing app-groups and detect any share-extension implicit group.<appBundleId>. */
++	NSDictionary *mainOrigEnt = dumpEntitlementsFromBinaryAtPath(mainExecutablePath);
++	NSMutableOrderedSet<NSString *> *sharedGroups = [NSMutableOrderedSet orderedSet];
++	NSArray *mainGroups = mainOrigEnt[@"com.apple.security.application-groups"];
++	if ([mainGroups isKindOfClass:[NSArray class]]) {
++		for (id g in mainGroups) {
++			if ([g isKindOfClass:[NSString class]] && ((NSString *)g).length > 0) {
++				[sharedGroups addObject:g];
++			}
++		}
++	}
++	NSString *pluginsDir = [appPath stringByAppendingPathComponent:@"PlugIns"];
++	for (NSString *plugName in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:pluginsDir error:nil]) {
++		NSString *plugPath = [pluginsDir stringByAppendingPathComponent:plugName];
++		NSDictionary *pInfo = infoDictionaryForAppPath(plugPath);
++		if (!pInfo) continue;
++		NSString *pExec = appMainExecutablePathForAppPath(plugPath);
++		if (pExec) {
++			NSDictionary *pEnt = dumpEntitlementsFromBinaryAtPath(pExec);
++			NSArray *pGroups = pEnt[@"com.apple.security.application-groups"];
++			if ([pGroups isKindOfClass:[NSArray class]]) {
++				for (id g in pGroups) {
++					if ([g isKindOfClass:[NSString class]] && ((NSString *)g).length > 0) {
++						[sharedGroups addObject:g];
++					}
++				}
++			}
++		}
++		NSDictionary *nsExt = pInfo[@"NSExtension"];
++		NSString *extPoint = [nsExt isKindOfClass:[NSDictionary class]] ? nsExt[@"NSExtensionPointIdentifier"] : nil;
++		if ([extPoint isEqualToString:@"com.apple.share-services"] && sharedGroups.count == 0 && appBundleId.length > 0) {
++			NSString *customGroup = [pInfo[@"AppGroupId"] isKindOfClass:[NSString class]] ? pInfo[@"AppGroupId"] : nil;
++			NSString *groupId = customGroup.length > 0 ? customGroup : [NSString stringWithFormat:@"group.%@", appBundleId];
++			[sharedGroups addObject:groupId];
++		}
++	}
++
+ 	BOOL hasAdditionalEncryptedBinaries = NO;
+ 	NSMutableSet<NSString *> *signedBundleExecutables = [NSMutableSet set];
+ 
+@@ -414,14 +1110,21 @@
+ 		NSString *bundleExecutable = infoDict[@"CFBundleExecutable"];
+ 		if (!bundleId || !bundleExecutable || bundleId.length == 0 || bundleExecutable.length == 0) continue;
+ 
+-		NSString *bundleMainExecutablePath = [[filePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:bundleExecutable];
++		NSString *bundleDir = [filePath stringByDeletingLastPathComponent];
++		NSString *bundleMainExecutablePath = [bundleDir stringByAppendingPathComponent:bundleExecutable];
+ 		if (![[NSFileManager defaultManager] fileExistsAtPath:bundleMainExecutablePath]) continue;
+ 
+ 		NSString *packageType = infoDict[@"CFBundlePackageType"];
+ 		if ([packageType isEqualToString:@"FMWK"]) continue;
+ 
++		/* Skip non-ARM64 nested bundles (e.g. WatchOS arm64_32 apps inside Watch/). */
++		BOOL isMainExec = isSameFile(bundleMainExecutablePath, mainExecutablePath);
++		if (!isMainExec && !isMachoFile(bundleMainExecutablePath)) {
++			continue;
++		}
++
+ 		NSMutableDictionary *entitlementsToUse = dumpEntitlementsFromBinaryAtPath(bundleMainExecutablePath).mutableCopy;
+-		if (isSameFile(bundleMainExecutablePath, mainExecutablePath) && !entitlementsToUse) {
++		if (isMainExec && !entitlementsToUse) {
+ 			entitlementsToUse = @{
+ 				@"application-identifier": @"TROLLTROLL.*",
+ 				@"com.apple.developer.team-identifier": @"TROLLTROLL",
+@@ -436,6 +1139,16 @@
+ 			entitlementsToUse = [NSMutableDictionary new];
+ 		}
+ 
++		if (sharedGroups.count > 0) {
++			BOOL isPlugIn = [bundleDir.pathExtension.lowercaseString isEqualToString:@"appex"];
++			if (isMainExec || isPlugIn) {
++				NSArray *existingGroups = entitlementsToUse[@"com.apple.security.application-groups"];
++				if (![existingGroups isKindOfClass:[NSArray class]] || existingGroups.count == 0) {
++					entitlementsToUse[@"com.apple.security.application-groups"] = [sharedGroups array];
++				}
++			}
++		}
++
+ 		NSObject *containerRequiredO = entitlementsToUse[@"com.apple.private.security.container-required"];
+ 		BOOL containerRequired = YES;
+ 		if ([containerRequiredO isKindOfClass:[NSNumber class]]) {
+@@ -453,9 +1166,9 @@
+ 			}
+ 		}
+ 
+-		int r = signMachOFile(bundleMainExecutablePath, entitlementsToUse);
++		int r = signMachOFileEx(bundleMainExecutablePath, entitlementsToUse, isMainExec);
+ 		if (r == 180) {
+-			if (isSameFile(bundleMainExecutablePath, mainExecutablePath)) {
++			if (isMainExec) {
+ 				return 180;
+ 			}
+ 			hasAdditionalEncryptedBinaries = YES;
+@@ -472,12 +1185,9 @@
+ 	for (NSURL *fileURL in enumerator) {
+ 		NSString *filePath = fileURL.path.stringByStandardizingPath;
+ 		if ([signedBundleExecutables containsObject:filePath]) continue;
+-
+-		BOOL isDir = NO;
+-		if (![[NSFileManager defaultManager] fileExistsAtPath:filePath isDirectory:&isDir] || isDir) continue;
+ 		if (!isMachoFile(filePath)) continue;
+ 
+-		int r = signMachOFile(filePath, nil);
++		int r = signMachOFileEx(filePath, nil, NO);
+ 		if (r == 180) {
+ 			if (isSameFile(filePath, mainExecutablePath)) {
+ 				return 180;
+--- <WORKSPACE>/scratch/wip38/backup-trollstore/uicache.m	2026-12-23 19:39:00
++++ <HOME>/ios26-dada-work/TrollStore-k90/RootHelper/uicache.m	2026-12-30 09:31:23
+@@ -274,18 +274,25 @@
+ 	NSURL *fileURL;
+ 	NSDirectoryEnumerator *enumerator = [[NSFileManager defaultManager] enumeratorAtURL:[NSURL fileURLWithPath:appBundlePath] includingPropertiesForKeys:nil options:0 errorHandler:nil];
+ 	while ((fileURL = [enumerator nextObject])) {
+-		NSString *filePath = fileURL.path;
+-		chown(filePath.fileSystemRepresentation, 33, 33);
+-		chmod(filePath.fileSystemRepresentation, 0644);
++		const char *fsPath = fileURL.path.fileSystemRepresentation;
++		struct stat sb;
++		if (lstat(fsPath, &sb) != 0) continue;
++		if (S_ISLNK(sb.st_mode)) {
++			lchown(fsPath, 33, 33);
++			continue;
++		}
++		chown(fsPath, 33, 33);
++		chmod(fsPath, S_ISDIR(sb.st_mode) ? 0755 : 0644);
+ 	}
+ 
+ 	enumerator = [[NSFileManager defaultManager] enumeratorAtURL:[NSURL fileURLWithPath:appBundlePath] includingPropertiesForKeys:nil options:0 errorHandler:nil];
+ 	while ((fileURL = [enumerator nextObject])) {
+ 		NSString *filePath = fileURL.path;
+-		BOOL isDir = NO;
+-		[[NSFileManager defaultManager] fileExistsAtPath:filePath isDirectory:&isDir];
+-		if (isDir || isMachoFile(filePath)) {
+-			chmod(filePath.fileSystemRepresentation, 0755);
++		const char *fsPath = filePath.fileSystemRepresentation;
++		struct stat sb;
++		if (lstat(fsPath, &sb) != 0 || S_ISLNK(sb.st_mode)) continue;
++		if (S_ISDIR(sb.st_mode) || isMachoFile(filePath)) {
++			chmod(fsPath, 0755);
+ 		}
+ 	}
+ 
+@@ -328,7 +335,8 @@
+ 		usleep(200000);
+ 	}
+ 
+-	/* Mark any existing third-party app container in /private/var/containers/Bundle/Application with _TrollStore. */
++	/* Mark any existing third-party app container in /private/var/containers/Bundle/Application with _TrollStore,
++	 * and one-shot migrate apps lacking CoreEntitlements DER (slot 7) so ShareExtensions / App Groups work. */
+ 	NSString *bundleRoot = @"/private/var/containers/Bundle/Application";
+ 	for (NSString *uuid in [fm contentsOfDirectoryAtPath:bundleRoot error:nil]) {
+ 		NSString *containerDir = [bundleRoot stringByAppendingPathComponent:uuid];
+@@ -339,6 +347,35 @@
+ 			if (![fm fileExistsAtPath:marker]) {
+ 				[[NSData data] writeToFile:marker atomically:YES];
+ 			}
++			NSString *derStamp = [containerDir stringByAppendingPathComponent:@".redwood-der-resign-v1"];
++			if (![fm fileExistsAtPath:derStamp]) {
++				NSString *appPath = [containerDir stringByAppendingPathComponent:item];
++				NSString *mainExec = appMainExecutablePathForAppPath(appPath);
++				BOOL needsDER = (mainExec != nil && !machoHasDEREntitlements(mainExec));
++				if (!needsDER) {
++					NSString *pluginsPath = [appPath stringByAppendingPathComponent:@"PlugIns"];
++					for (NSString *plug in [fm contentsOfDirectoryAtPath:pluginsPath error:nil]) {
++						NSString *plugExec = appMainExecutablePathForAppPath([pluginsPath stringByAppendingPathComponent:plug]);
++						if (plugExec != nil && !machoHasDEREntitlements(plugExec)) {
++							needsDER = YES;
++							break;
++						}
++					}
++				}
++				if (needsDER) {
++					NSLog(@"[ensureTrollStoreInstalled] migrating %@ to DER entitlements", appPath);
++					int sr = signApp(appPath);
++					if (sr == 0 || sr == 184) {
++						fixPermissionsOfAppBundle(appPath);
++						registerPath(appPath, NO, NO);
++						[[NSData data] writeToFile:derStamp atomically:YES];
++					} else {
++						NSLog(@"[ensureTrollStoreInstalled] DER migration signApp(%@) returned %d", appPath, sr);
++					}
++				} else {
++					[[NSData data] writeToFile:derStamp atomically:YES];
++				}
++			}
+ 		}
+ 	}
+ 
+--- <WORKSPACE>/scratch/wip38/backup-trollstore/TSUtil.m	2026-12-23 19:39:00
++++ <HOME>/ios26-dada-work/TrollStore-k90/Shared/TSUtil.m	2026-12-30 09:31:22
+@@ -612,7 +612,7 @@
+ 		return nil;
+ 	}
+ 
+-	NSDictionary *entitlements = parseMachOEntitlementsData([NSData dataWithContentsOfFile:binaryPath]);
++	NSDictionary *entitlements = parseMachOEntitlementsData([NSData dataWithContentsOfFile:binaryPath options:NSDataReadingMappedIfSafe error:nil]);
+ 	if (entitlements) {
+ 		return entitlements;
+ 	}

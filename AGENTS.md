@@ -17,13 +17,13 @@
 ## 规则 3：危险操作先确认
 
 - 不执行 `fastboot oem lock`；不升级 HyperOS 4。
-- 写分区/清数据/重装 DSU/切换载荷前先告知用户并得到确认；记录到 `PROGRESS.md`。
+- 真正具有破坏性的操作（刷写 `boot_a`/`boot_b` 等持久化分区、清 `/data` 数据、重装 DSU）前须先告知用户并得到确认；**纯内存测试载荷冷启动/切换（`fastboot boot` + `stage` + `oem run`，不写任何分区）无需询问用户，直接自主测试并把进展记录到 `PROGRESS.md`，功能测通后再请用户验收**。
 - 只从原始来源下载工具，记录 URL 与哈希。
 
 ## 规则 4：操作坑（必读）
 
 - `oem stop` 后直接 `oem run` **不会刷新屏幕**（停在旧画面），必须完整冷启动：`oem stop` 等 `result: returned` → `oem hang` 重启回 Android → `adb reboot bootloader` → `fastboot boot dada-usb-k90stack.img` → 等 `product: xnuloader` → `fastboot stage <payload>` → `fastboot oem run`。
-- 当前基线可用载荷：**免电脑双系统 52 GiB 原生 APFS + 24 MHz 音频时基/全外放/听筒/通话麦 + 巨魔 UI 直装 + OLED 调光 + 5G VoLTE + 亮屏菜单黄金基线** `macos-build/dada-boot-b-ios-wip35i-apfs-24mhz-audio-v4.img`（已刷入闲置 `boot_b`，当前激活 `slot_b`，96 MiB，SHA-256 `aef58356…`；搭配 88.64 MiB XNUP `backup-wip35i-dualboot-apfs-24mhz-audio-v4-20261227/wip35i-audio-final.bin` `ad6ed2fa…` 及 **`dada-menu-v4`** 亮屏图形开机菜单，不动 `boot_a`/LUN0 GPT/`/data`/DSU）：冷开机自动唤醒小米 15 OLED 背光（EL1 页表映射 GCC/MDSS/DSI0/DISPCC + `DCS 0x51=800`）并弹出 8 秒可见菜单，支持音量键选单与 `[2]` 免电脑一键切回原厂 Android（安卓侧 `init_boot_a` 已部署 KernelSU v3.3.2 + `切换到 iOS 26 (Slot B)` 一键切回），完整集成 **24 MHz Mach 时基（`ANNIBALE_ARM64E_USERLAND=1` + `bitbang_wait` 时基修正，外放/听筒/王者荣耀游戏音频 0 欠载无爆音）+ 通话听筒/外放切换（`OBJECT_RECEIVER` + `GPIO67` + `0x42` 10 dB / 双功放 14 dB + CS35L43 HPF/ZC + `redwood_guard`）+ 通话麦克风（`gain=6, vol=6` 防削波、`0 frames skipped`）+ `com.apple.airplayd.plist` 与 K90 FeatureFlags 解析（571 LaunchDaemons + 32 LaunchAngels + 733 AppExtensions，消除通话“更多”卡死与 `audiomxd` 崩溃）+ `libredwood_torch.dylib` 麦克风源发布与 AudioRemix 防崩绕过（手电筒与防崩共存；语音备忘录录后静音留作后续项）+ 52 GiB 原生可写持久 APFS `/private/var`（`var_fs=apfs`）+「文件→我的 iPhone」与 LocalSend 传包闭环 + TrollStore UI 真机直装 IPA + 小米 15 OLED 原生控制中心/设置亮度调节 + `publishWifiAddress`/`publishDefaultsNode` + 双实体 SIM 5G SA/NSA + Skywalk `pdp_ip0..3` 高速 5G 上网 + VoLTE/VoNR IMS + 只读 QTEE/CPFM (`qteels_v01`，RPMB/persist/LUN5 严格零写入)** + `bbfw_extract`/`cc_patch` + GPU 120 Hz + Wi-Fi 开机自动重连（含 `org.unixnu.wifi.supplicant`）+ 蓝牙 + 小米 MCA 充电稳态 + PM8550 手电筒与 45°C 温控保护；独立备份见 `backup-wip35i-dualboot-apfs-24mhz-audio-v4-20261227/`（前代 `wip34i` 备份见 `backup-wip34i-dualboot-apfs-5g-volte-v4-20261225/`，前代 HFSX `wip31` 备份见 `backup-wip31-dualboot-5g-volte-v4-20261224/`，`wip27` 备份见 `backup-wip27-dualboot-5g-qtee-20261224/`，`wip25` 备份见 `backup-dualboot-wip25-20261224/`）；旧实验变体已归档至 `macos-build/archive/`，勿再用。
+- 当前基线可用载荷：**免电脑双系统 52 GiB 原生 APFS + 低功耗/降温 + APFS/Wi-Fi/唤醒硬化 + 巨魔提速/DER 签名 + MiniAMFI/QQ/B 站视频修复黄金基线 (`wip38` / `v0.38`)** `macos-build/dada-boot-b-ios-wip38-apfs-power-metal-v4.img`（已刷入闲置 `boot_b`，当前激活 `slot_b`，96 MiB，SHA-256 `116daf97…`；搭配 88.85 MiB XNUP `backup-wip38-dualboot-apfs-power-metal-v4-20261230/wip38-payload.bin` `cb544a09…` 及 **`dada-menu-v4`** 亮屏图形开机菜单，不动 `boot_a`/LUN0 GPT/`/data`/DSU）：在 `wip37c` 全部低功耗/音频/5G VoLTE 能力之上新增：① K90 APFS 硬化（`4c88e4f6` 等 10 项）+ 修复设置储存空间翻倍显示（还原 12 GiB + 52 GiB 真实容量）+ 开机自动回收 `SaveToFiles` `NSIRD_*` 临时残留；② Wi-Fi 5 层抗断连修复（`control_port_no_encrypt=false` 修复 GTK/PTK Rekey、`redwood_sta_lost` 自动重连、`dadawifi_ltr=1`、暗屏 `10 ms` 轮询、V53 保护 `supplicant/wifid`）+ 长待机唤醒 4 项硬化（`LCK_MTX` SPMI 重试、DSI TPG 超时复位与 `0x11/0x29` 重发、`hakios_dada_cpu_panel_wake()`）——注：长待机唤醒与长时间 Wi-Fi 稳定仍保持长期实测观察；③ 巨魔 1 MiB 流式原地签名 + CoreEntitlements DER slot 7（修复文件 App → LocalSend 分享卡片闪退）+ 同卷 `rename` / 单遍 `fts_open` 提速安装；④ 移植 K90 MiniAMFI（`CS_PLATFORM_BINARY` 区分 + `CS_ENTITLEMENTS_VALIDATED`）+ `CNTKCTL_EL1.PL0VCTEN` 修复 QQ 闪退；⑤ 移植 K90 GPU/Metal/AIR/显示/IOSurface 全套修复（`ce620f80`/`f8bb8363`/`7fcca1fb`/`bf287759` 双份 Metal 驱动、`a8aad6da`/`9b525ef5`/`a4623813`/`58e9c59d` + Mesa `0038`/`0041`–`0049`、`AnnibaleGPU` SMMU 恢复防卡死、`MiniIOMobileFramebuffer` 视频叠加层与 `MiniIOSurface` ABI26 12B 头），修复 B 站闪退、GPU 故障卡死、视频黑屏/绿屏与 `cameracaptured` IFPC 后 SMMU 故障；独立备份见 `backup-wip38-dualboot-apfs-power-metal-v4-20261230/`（前代 `wip37c` 备份见 `backup-wip37c-dualboot-apfs-power-v4-20261229/` `2b50077c…`，前代 `wip35i` 备份见 `backup-wip35i-dualboot-apfs-24mhz-audio-v4-20261227/` `aef58356…`，前代 `wip34i`/`wip31`/`wip27`/`wip25` 均完好保留）；旧实验变体已归档至 `macos-build/archive/`，勿再用。
 - 详细进度、截图、未试方案见 `docs/08-当前进度-问题-方案-实验记录.md`。
 
 ## 规则 5：重大里程碑同步 GitHub（发布前必须先询问用户）
@@ -31,3 +31,8 @@
 - 本项目已同步备份至 GitHub（仓库 `yexueshenghan/xiaomi15-ios26-dada`，本地镜像仓库目录 `github-repo/`），用于跨电脑恢复开发与供其他小米 15（`dada`）用户免编译直接套用。
 - 每次取得**重大突破**并在手机真机应用、经用户验收后，须主动提醒并**先询问用户是否要同步推送并发布 GitHub Release**；**得到用户明确确认后**再执行 `git push` 与 `gh release create`。
 - 上传前必须做脱敏与合规审查：严禁上传个人隐私（Wi-Fi 密码、设备序列号、IMEI/IMSI/手机号、Apple ID）、严禁上传苹果 11 GiB 系统卷 `system.apfs`/IPSW 及每机唯一的 LUN5/EFS/射频校准分区；大体积二进制产物（`boot_b` 镜像、XNUP 载荷、loader）统一放 GitHub Releases 并附 `SHA256SUMS.txt`，不进 git 历史。
+
+## 规则 6：优先关注并参考红米 K90 等同行/上游项目最新动态
+
+- 在设计或实施任何子系统修复前，须主动检查隔壁红米 K90（`iola1999/hackios-redmi-k90-annibale`、`iola1999/hackios-xnu-kernel` `k90-port`、`iola1999/hackios-xnu-userland` `k90-port`）及 `superboyyy/hakios-arm64e-dada` 等相关项目的最新提交、RCA 分析文档与开源实现，优先复用已验证思路。
+- 移植前必须核实小米 15（`dada`）与参考机型的驱动/固件/硬件差异，严禁盲目照搬覆盖已验收基线。

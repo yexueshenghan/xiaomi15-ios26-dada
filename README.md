@@ -1,10 +1,10 @@
-# 小米 15（dada）原生运行 iOS 26.6.2 — 双系统 · 52 GiB APFS · 24 MHz 音频 · 5G VoLTE
+# 小米 15（dada）原生运行 iOS 26.6.2 — 双系统 · 52 GiB APFS · 0.836 W 低功耗 · 24 MHz 音频 · 5G VoLTE · QQ/B 站视频
 
-> **当前版本：`v0.35i`（2026-12-27）** — 第一阶段「音频黄金基线」
+> **当前版本：`v0.38`（2026-12-30）** — 第二阶段「功耗治理 + APFS/Wi-Fi/唤醒硬化 + 巨魔提速/DER 签名 + MiniAMFI/Metal/AIR 应用兼容黄金基线」
 > 设备：Xiaomi 15（代号 `dada`，Snapdragon 8 Elite / SM8750）
 > 目标系统：iOS 26.6.2（23G90，iPhone18,1 / arm64e 用户态）
-> 黄金基线：`dada-boot-b-ios-wip35i-apfs-24mhz-audio-v4.img`（96 MiB，SHA-256 `aef58356…`）
-> 配套 RAM 载荷：`wip35i-audio-final.bin`（92,941,304 B，SHA-256 `ad6ed2fa…`）
+> 黄金基线：`dada-boot-b-ios-wip38-apfs-power-metal-v4.img`（96 MiB，SHA-256 `116daf97…`）
+> 配套 RAM 载荷：`wip38-payload.bin`（93,169,592 B / 88.85 MiB，SHA-256 `cb544a09…`）
 
 本项目是小米 15（`dada`）上运行原生 iOS 26 的完整开源整理：**免编译即可套用的 Release 二进制** + **可 100% 复现内核与用户态的用户态源码/补丁/脚本** + **换电脑无缝接力的开发文档**。
 
@@ -12,7 +12,7 @@
 
 ---
 
-## 一、功能支持矩阵（v0.35i，2026-12-27 真机验收状态）
+## 一、功能支持矩阵（v0.38，2026-12-30 真机验收状态）
 
 ### ✅ 启动与双系统
 | 功能 | 状态 | 说明 |
@@ -27,9 +27,10 @@
 |---|---|---|
 | 52 GiB 原生可写持久 APFS `/private/var` | ✅ | 64 GiB DSU（12 GiB System + 52 GiB APFS Data），原生 APFS 内核驱动，重启持久 |
 | 文件 App「我的 iPhone」 | ✅ | 基于真实 `usermanagerd` Persona + `LocalStorageFileProvider` |
-| LocalSend 局域网互传 | ✅ | 配合文件 App / Filza 完成传包闭环 |
-| TrollStore UI 真机直装 IPA | ✅ | 修复 `spawn_validate_persona`/`chgproccnt`，彻底解决「安装错误 1」 |
-| 文件→我的 iPhone / 打开文件 / Safari 分享 | ✅ | 52 GiB APFS 版本已验收 |
+| LocalSend 局域网互传 & 文件 App 分享卡片 | ✅ | CoreEntitlements DER slot 7（`0xfade7172`）+ App Group 继承，修复文件 App 点 LocalSend 分享卡片秒退 |
+| TrollStore UI 真机直装大包 IPA（快速） | ✅ | K90 APFS 硬化（`4c88e4f6` 等 10 项）+ 1 MiB 流式原地签名 + 同卷 O(1) `rename` + 单遍 `fts_open` 提速，修复 Error 176/175 与安装缓慢；开机自动清理 `SaveToFiles` 临时残留 |
+| 设置 → 储存空间真实容量显示 | ✅ | 修复 138 GB 翻倍统计，准确显示 `/`（12 GiB）+ `/private/var`（52 GiB）真实容量 |
+| 第三方大型 App（QQ / 哔哩哔哩视频播放） | ✅ | K90 MiniAMFI + `CNTKCTL_EL1.PL0VCTEN` 修复 QQ 闪退；K90 Metal（`ce620f80`/`f8bb8363`/`7fcca1fb`/`bf287759`）+ Mesa AIR（`a8aad6da`/`9b525ef5`/`a4623813`/`58e9c59d` + `0038`/`0041`–`0049`）+ `AnnibaleGPU` SMMU 恢复防卡死 + `MiniIOMobileFramebuffer` 视频叠加层 + `MiniIOSurface` ABI26 12B 头，修复 B 站闪退、GPU 故障卡死、视频黑屏/绿屏与 `cameracaptured` IFPC 后 SMMU 故障 |
 
 ### ✅ 音频与通话
 | 功能 | 状态 | 说明 |
@@ -53,28 +54,29 @@
 ### ✅ 显示与硬件
 | 功能 | 状态 | 说明 |
 |---|---|---|
-| Adreno 830 GPU 120 Hz Metal | ✅ | K90 直连栈（`adreno8` + `AnnibaleGPU` + `AnnibaleMetal` + `libannibaleair`） |
+| Adreno 830 GPU 120 Hz Metal & 故障自愈 | ✅ | K90 直连栈（`adreno8` + `AnnibaleGPU` + `AnnibaleMetal` + `libannibaleair`）+ G30 GMU `force_off` 恢复 + `adreno8_ifpc=1` + 32-wave 私有内存修复（`0038`），消除 GPU 故障冻结 |
+| 熄屏低功耗 & 温控治理（无损峰值性能） | ✅ | 假熄屏修复 + `fb_dcs_sleep=1` + `dadacpu_park=1` Prime 核熄屏停车（`0%/0%`）+ V53 Jetsam（消除 `cameracaptured`/`assetsd` 崩环）+ 精简 12 个冗余后台 + 暗屏 32 Hz 触控，熄屏净功耗 `~3.0 W → 0.836 W`（-72%），峰值 `3.53/4.09 GHz` 与 GPU `1.1 GHz` 无损 |
 | 原生 OLED 控制中心 / 设置亮度调节 | ✅ | `MiniAppleARMBacklight` + DCS `0x51` 实时调光 |
 | PM8550 手电筒与 45°C 温控 | ✅ | 锁屏/控制中心手电筒正常，`torch_max_s=120` |
 | 小米 MCA 充电稳态 | ✅ | 5V/3A 稳态，充电不掉电 |
 | 触摸 S3910 | ✅ | `dadatouch=1` 原生触摸 |
 
-### ⚠️ 部分可用
+### ⚠️ 部分可用 / 持续观察
 | 功能 | 状态 | 现象 / 线索 |
 |---|---|---|
-| 语音备忘录 | ⚠️ | 不崩溃不中断，但**录后回放静音**（`wip35f` 可录 8.6 s，`.qta` 21 KB 四轨，PCM 为 0；见 `ROADMAP.md` P2-6） |
-| 「存储到文件」与备忘录协同分享 | ⚠️ | `SaveToFiles` 被 `launchd` 以 `OS_REASON_LIBXPC (7) code 0x3` 强杀；备忘录分享面板偶发空白页 |
-| 王者荣耀 | ⚠️ | **音频已修好**（0 欠载无爆音）；**画面渲染异常**待修（修复前需用户提供录屏） |
+| 长时间 Wi-Fi 稳定 & 长时间待机唤醒 | ⚠️ 持续观察 | `v0.38` 已合入 5 层 Wi-Fi 抗断连修复（含 1 字节 `control_port_no_encrypt=false` GTK/PTK Rekey 修复 + `redwood_sta_lost` 自动重连 + `dadawifi_ltr=1` + V53 保护 `supplicant/wifid`）与 4 项长待机唤醒硬化（`LCK_MTX` SPMI 重试、DSI TPG 超时复位与 `0x11/0x29` 重发、`hakios_dada_cpu_panel_wake()`），仍需更长时间日常实测验收 |
+| 视频硬解（Iris VideoToolbox） | ⚠️ | 当前 B 站等视频走软件解码 + OpenGL ES over Metal 渲染，画面色彩与播放正常；尚未移植 SM8750 Iris 硬件解码（高码率帧率受限，见 `ROADMAP.md` P1） |
+| 语音备忘录 | ⚠️ | 不崩溃不中断，但**录后回放静音**（`wip35f` 可录 8.6 s，`.qta` 21 KB 四轨，PCM 为 0；见 `ROADMAP.md` P2） |
+| 王者荣耀 | ⚠️ | **音频已修好**（0 欠载无爆音）；**画面渲染异常**待修（`v0.38` 合入了 G37/A830/ir3 大量渲染修复，待进一步实测验证） |
 
 ### ❌ 待开发 / 待修
 | 功能 | 状态 | 说明 |
 |---|---|---|
-| 锁屏密码与屏下指纹（Touch ID / BiometricKit） | ❌ | 无法设置锁屏密码（Keybag/SEP 链路），无屏下指纹；参考红米 K90 进展（P1-3） |
-| 隔空投送（AirDrop / AWDL） | ❌ | 未开发（P1-4） |
-| Apple ID 登录与 App Store | ❌ | 无真实 Secure Enclave / FairPlay；待评估可用范围（P1-5） |
+| 锁屏密码与屏下指纹（Touch ID / BiometricKit） | ❌ | 无法设置锁屏密码（Keybag/SEP 链路），无屏下指纹；参考红米 K90 进展 |
+| 隔空投送（AirDrop / AWDL） | ❌ | 已实验排查至 `wip36p` 后暂搁置（详见 `PROGRESS.md`） |
+| Apple ID 登录与 App Store / Rootless 生态 | ❌ | 无真实 Secure Enclave / FairPlay；后续可参考 K90 Rootless + ElleKit + iAuth 生态方案评估 |
 | 相机 | ❌ | 当前 `sharedCaptureDeviceVendor` 对非手电筒调用方返回 nil（无相机设备） |
-| GPS | ❌ | 当前 cmdline `exec_deny` 屏蔽 `gpsd` |
-| 系统能耗与续航优化 | ❌ | 清理空转/崩环后台守护进程（`UARPUpdaterServiceUSBPD`/`mobileassetd` 等）、长待机 Jetsam 治理（P1-2） |
+| GPS / 整机 SS3 深睡 | ❌ | 当前 cmdline 屏蔽 `gpsd`；整机 SS3 深睡（向 K90 0.29 W 靠拢）待后续推进 |
 
 完整待办与已有线索见 [`ROADMAP.md`](ROADMAP.md)。
 
@@ -108,7 +110,7 @@
 └── reference/                    ← 上游 README / 解锁规则离线备份
 ```
 
-> Release 二进制资产不进入 git：`boot_b` 镜像、XNUP 载荷、loader 镜像、安卓 KSU 包在 GitHub Releases（`v0.35i`）中提供，并附 `SHA256SUMS.txt`。
+> Release 二进制资产不进入 git：`boot_b` 镜像、XNUP 载荷、loader 镜像、安卓 KSU 包在 GitHub Releases（最新 `v0.38`，前代 `v0.35i`）中提供，并附 `SHA256SUMS.txt`。
 
 ---
 
@@ -133,10 +135,10 @@
 
 ```bash
 adb reboot bootloader
-# 下载 Release 资产：dada-usb-k90stack.img（2.1 MiB）与 wip35i-audio-final.bin（88.64 MiB）
+# 下载 Release 资产：dada-usb-k90stack.img（2.1 MiB）与 wip38-payload.bin（88.85 MiB）
 fastboot boot dada-usb-k90stack.img
 # 等 fastboot getvar product 显示 xnuloader：
-fastboot stage wip35i-audio-final.bin
+fastboot stage wip38-payload.bin
 fastboot oem run
 ```
 
@@ -152,7 +154,7 @@ fastboot oem run
 
 ```bash
 adb reboot bootloader
-fastboot flash boot_b dada-boot-b-ios-wip35i-apfs-24mhz-audio-v4.img
+fastboot flash boot_b dada-boot-b-ios-wip38-apfs-power-metal-v4.img
 fastboot set_active b
 fastboot reboot
 ```
@@ -207,16 +209,15 @@ fastboot reboot
 
 ---
 
-## 五、发布资产（GitHub Release `v0.35i`）
+## 五、发布资产（GitHub Release `v0.38`）
 
 | 资产 | 大小 | SHA-256 | 用途 |
 |---|---|---|---|
-| `dada-boot-b-ios-wip35i-apfs-24mhz-audio-v4.img` | 100,663,296 B（96.0 MiB） | `aef583565f0a1220a1c6b7eb38d90f75604f8798a4d6acb0c2de17f1e051b9a8` | 双系统 `boot_b` 镜像（loader + AVB0 + XNUP 载荷 + AVBf） |
-| `wip35i-audio-final.bin` | 92,941,304 B（88.64 MiB） | `ad6ed2fac89a19fdcefbce145fa8ceb03fe86e4d92e034e7698c1f4e0952bc94` | 免刷机 RAM 载荷（XNUP：kernel + ramdisk + cmdline） |
+| `dada-boot-b-ios-wip38-apfs-power-metal-v4.img` | 100,663,296 B（96.0 MiB） | `116daf978adddcf5c38e969cf0612e1abf999fc7d20f4cd306c109417364a328` | 双系统 `boot_b` 镜像（loader + AVB0 + `wip38` 载荷 + AVBf） |
+| `wip38-payload.bin` | 93,169,592 B（88.85 MiB） | `cb544a098d9aa5cf27e74d7419746be8f35bebba274ad67e022224e3bad6a494` | 免刷机 RAM 载荷（XNUP：kernel + ramdisk + cmdline） |
 | `dada-usb-k90stack.img` | 2,240,512 B（2.1 MiB） | `bedfffb1a505a9268a4359be2042ccef816db27f55075320e54831c38fa53b01` | USB Fastboot 引导器（xnuloader） |
 | `dada-menu-loader-v4.img` | 2,256,896 B（2.15 MiB） | `64f47db8f143196af76228a37be2c6994dcf250d5bf1253efd29f3cb09551ea4` | 亮屏开机菜单独立引导镜像（`dada-menu-v4`） |
-| `android-to-ios-ksu-os3.0.307.tar.gz` | — | 见 Release `SHA256SUMS.txt` | 安卓侧 KernelSU 一键切回 iOS 26 包（`init_boot_a_ksu_v3.3.2.img` **仅适用于 `OS3.0.307.0.WOCCNXM`**） |
-| `SHA256SUMS.txt` | — | — | 全部资产的 SHA-256 校验清单 |
+| `SHA256SUMS.txt` | — | — | 全部资产的 SHA-256 校验清单（安卓 KSU 包沿用 `v0.35i` 的 `android-to-ios-ksu-os3.0.307.tar.gz`） |
 
 > 校验方式：`shasum -a 256 -c SHA256SUMS.txt`（macOS/Linux）或 `certutil -hashfile <file> SHA256`（Windows）。
 
